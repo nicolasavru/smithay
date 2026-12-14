@@ -2459,10 +2459,18 @@ where
         Event::ClientMessage(msg) => {
             if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
                 trace!(
-                    event = std::str::from_utf8(&reply.name).unwrap(),
+                    event = %String::from_utf8_lossy(&reply.name),
                     message = ?msg,
                     "got X11 client event message",
                 );
+            }
+            if msg.format != 32 {
+                debug!(
+                    format = msg.format,
+                    type_ = msg.type_,
+                    "Ignoring X11 ClientMessage with unsupported format",
+                );
+                return Ok(());
             }
             match msg.type_ {
                 x if x == xwm.atoms.WL_SURFACE_ID => {
@@ -2750,10 +2758,9 @@ where
                         _ => {
                             debug!(
                                 "Unhandled WM_PROTOCOLS client msg of type {:?}",
-                                String::from_utf8(
-                                    conn.get_atom_name(data[0])?.reply_unchecked()?.unwrap().name
-                                )
-                                .ok()
+                                conn.get_atom_name(data[0])?
+                                    .reply_unchecked()?
+                                    .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
                             )
                         }
                     }
@@ -2796,7 +2803,9 @@ where
                 x => {
                     debug!(
                         "Unhandled client msg of type {:?}",
-                        String::from_utf8(conn.get_atom_name(x)?.reply_unchecked()?.unwrap().name).ok()
+                        conn.get_atom_name(x)?
+                            .reply_unchecked()?
+                            .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
                     )
                 }
             }
@@ -2809,8 +2818,8 @@ where
                     .reply()?
                     .output;
                 if current_primary != xwm.randr_primary {
+                    let primary_name = xwm.get_randr_primary_output()?;
                     xwm.randr_primary = current_primary;
-                    let primary_name = xwm.get_randr_primary_output().unwrap();
                     drop(_guard);
 
                     state.randr_primary_output_change(xwm_id, primary_name);
@@ -2915,3 +2924,6 @@ fn atom_from_mime(
             .map(|reply| reply.atom),
     })
 }
+
+#[cfg(test)]
+mod tests;
