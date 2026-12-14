@@ -1578,6 +1578,69 @@ impl X11Wm {
             Ok(colormap)
         }
     }
+
+    fn is_internal_window(&self, window: X11Window) -> bool {
+        window == *self.wm_window
+            || window == *self.xsettings.window
+            || self.clipboard.has_window(&window)
+            || self.primary.has_window(&window)
+            || self.dnd.has_window(&window)
+    }
+
+    fn track_root_window(
+        &mut self,
+        window: X11Window,
+        override_redirect: bool,
+    ) -> Result<Option<X11Surface>, ReplyOrIdError> {
+        let _guard = self.span.clone().entered();
+        if self.is_internal_window(window)
+            || self
+                .windows
+                .iter()
+                .any(|s| s.window_id() == window || s.mapped_window_id() == Some(window))
+        {
+            return Ok(None);
+        }
+
+        let Some(attrs) = self.conn.get_window_attributes(window)?.reply_unchecked()? else {
+            return Ok(None);
+        };
+        if attrs.class != WindowClass::INPUT_OUTPUT {
+            return Ok(None);
+        }
+
+        self.conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE),
+        )?;
+        self.conn.flush()?;
+
+        let Some(geo) = self.conn.get_geometry(window)?.reply_unchecked()? else {
+            return Ok(None);
+        };
+        let geometry = Rectangle::<i32, Client>::new(
+            (geo.x as i32, geo.y as i32).into(),
+            (geo.width as i32, geo.height as i32).into(),
+        )
+        .to_f64()
+        .to_logical(self.client_scale.load(Ordering::Acquire))
+        .to_i32_round();
+
+        let surface = X11Surface::new(
+            Some(self),
+            window,
+            override_redirect,
+            Arc::downgrade(&self.conn),
+            self.atoms,
+            self.servertime_counter,
+            geometry,
+            self.dnd.xdnd_active.clone(),
+        );
+        surface.update_properties()?;
+        self.windows.push(surface.clone());
+        Ok(Some(surface))
+    }
 }
 
 fn handle_event<D>(
@@ -1631,58 +1694,68 @@ where
 
     match event {
         Event::CreateNotify(n) => {
-            if n.window == *xwm.wm_window
-                || n.window == *xwm.xsettings.window
-                || xwm.clipboard.has_window(&n.window)
-                || xwm.primary.has_window(&n.window)
-                || xwm.dnd.has_window(&n.window)
-            {
-                return Ok(());
-            }
-
-            let attrs = conn.get_window_attributes(n.window)?.reply()?;
-            if attrs.class != WindowClass::INPUT_OUTPUT {
-                return Ok(());
-            }
-
-            xwm.conn.change_window_attributes(
-                n.window,
-                &ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE),
-            )?;
-            xwm.conn.flush()?;
-
-            if xwm.windows.iter().any(|s| s.mapped_window_id() == Some(n.window)) {
-                return Ok(());
-            }
-
-            let geo = conn.get_geometry(n.window)?.reply()?;
-            let geometry = Rectangle::<i32, Client>::new(
-                (geo.x as i32, geo.y as i32).into(),
-                (geo.width as i32, geo.height as i32).into(),
-            )
-            .to_f64()
-            .to_logical(xwm.client_scale.load(Ordering::Acquire))
-            .to_i32_round();
-
-            let surface = X11Surface::new(
-                Some(xwm),
-                n.window,
-                n.override_redirect,
-                Arc::downgrade(&conn),
-                xwm.atoms,
-                xwm.servertime_counter,
-                geometry,
-                xwm.dnd.xdnd_active.clone(),
-            );
-            surface.update_properties()?;
-            xwm.windows.push(surface.clone());
-
             drop(_guard);
-            if n.override_redirect {
-                state.new_override_redirect_window(xwm_id, surface);
-            } else {
-                state.new_window(xwm_id, surface);
+            if let Some(surface) = xwm.track_root_window(n.window, n.override_redirect)? {
+                if n.override_redirect {
+                    state.new_override_redirect_window(xwm_id, surface);
+                } else {
+                    state.new_window(xwm_id, surface);
+                }
+            }
+        }
+        Event::ReparentNotify(n) => {
+            if n.parent == xwm.screen.root {
+                drop(_guard);
+                if let Some(surface) = xwm.track_root_window(n.window, n.override_redirect)? {
+                    if n.override_redirect {
+                        state.new_override_redirect_window(xwm_id, surface);
+                    } else {
+                        state.new_window(xwm_id, surface);
+                    }
+                }
+            } else if let Some(pos) = xwm.windows.iter().position(|x| x.window_id() == n.window) {
+                if xwm.windows[pos].mapped_window_id() != Some(n.parent) {
+                    let surface = xwm.windows.remove(pos);
+                    let frame = surface.state.lock().unwrap().mapped_onto.take();
+                    let was_mapped = frame.is_some() || surface.is_mapped();
+                    let before_len = xwm.client_list.len() + xwm.client_list_stacking.len();
+                    xwm.client_list.retain(|w| *w != surface.window_id());
+                    xwm.client_list_stacking.retain(|w| *w != surface.window_id());
+                    let client_list_changed =
+                        xwm.client_list.len() + xwm.client_list_stacking.len() != before_len;
+
+                    if client_list_changed {
+                        conn.change_property32(
+                            PropMode::REPLACE,
+                            xwm.screen.root,
+                            xwm.atoms._NET_CLIENT_LIST,
+                            AtomEnum::WINDOW,
+                            &xwm.client_list,
+                        )?;
+                        conn.change_property32(
+                            PropMode::REPLACE,
+                            xwm.screen.root,
+                            xwm.atoms._NET_CLIENT_LIST_STACKING,
+                            AtomEnum::WINDOW,
+                            &xwm.client_list_stacking,
+                        )?;
+                    }
+                    if let Some(frame) = frame {
+                        let _ = conn.destroy_window(frame);
+                    }
+                    let _ = conn.change_window_attributes(
+                        n.window,
+                        &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+                    );
+
+                    drop(_guard);
+                    if was_mapped {
+                        state.unmapped_window(xwm_id, surface.clone());
+                        surface.set_wl_surface(state, None);
+                    }
+                    surface.handle_destroyed();
+                    state.destroyed_window(xwm_id, surface);
+                }
             }
         }
         Event::MapRequest(r) => {
@@ -1967,17 +2040,27 @@ where
                         let mut state = surface.state.lock().unwrap();
 
                         // It is possible that synthetic UnmapNotify will reach us when the window is mapped (eg. quick show-hide sequence),
-                        // honor the request and unmap before reparenting, to make sure it does not remap after reparent
-                        let cookie = conn.unmap_window(n.window)?;
-                        xwm.sequences_to_ignore
-                            .push(Reverse(cookie.sequence_number() as u16));
+                        // honor the request and unmap before reparenting, to make sure it does not remap after reparent.
+                        // Only reparent back to root if the window is still inside our frame (a client may have
+                        // reparented it directly into another window).
+                        let still_in_frame = state.mapped_onto.is_some_and(|frame| {
+                            conn.query_tree(n.window)
+                                .ok()
+                                .and_then(|c| c.reply_unchecked().ok().flatten())
+                                .is_some_and(|tree| tree.parent == frame)
+                        });
+                        if still_in_frame {
+                            let cookie = conn.unmap_window(n.window)?;
+                            xwm.sequences_to_ignore
+                                .push(Reverse(cookie.sequence_number() as u16));
 
-                        conn.reparent_window(
-                            n.window,
-                            xwm.screen.root,
-                            state.last_configure.loc.x as i16,
-                            state.last_configure.loc.y as i16,
-                        )?;
+                            conn.reparent_window(
+                                n.window,
+                                xwm.screen.root,
+                                state.last_configure.loc.x as i16,
+                                state.last_configure.loc.y as i16,
+                            )?;
+                        }
                         if let Some(frame) = state.mapped_onto.take() {
                             conn.destroy_window(frame)?;
                         }

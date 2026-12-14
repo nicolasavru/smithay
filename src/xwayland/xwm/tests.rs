@@ -59,6 +59,8 @@ struct TestState {
     xwm: Option<X11Wm>,
     new_windows: Vec<X11Surface>,
     mapped_windows: Vec<X11Window>,
+    unmapped_windows: Vec<X11Window>,
+    destroyed_windows: Vec<X11Window>,
     fullscreen_requests: Vec<X11Window>,
     maximize_requests: Vec<X11Window>,
     unmaximize_requests: Vec<X11Window>,
@@ -85,6 +87,8 @@ impl TestState {
             xwm: None,
             new_windows: Vec::new(),
             mapped_windows: Vec::new(),
+            unmapped_windows: Vec::new(),
+            destroyed_windows: Vec::new(),
             fullscreen_requests: Vec::new(),
             maximize_requests: Vec::new(),
             unmaximize_requests: Vec::new(),
@@ -167,8 +171,12 @@ impl XwmHandler for TestState {
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
-    fn unmapped_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
-    fn destroyed_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.unmapped_windows.push(window.window_id());
+    }
+    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.destroyed_windows.push(window.window_id());
+    }
 
     fn configure_request(
         &mut self,
@@ -1684,4 +1692,242 @@ fn xdnd_child_aware_walk_move_only_and_negative_y_drop() {
         }
     }
     assert!(*source.dropped.lock().unwrap());
+}
+
+#[test]
+fn mwm_hints_parse_accepts_short_slices_and_unknown_flag_bits() {
+    assert_eq!(MwmHints::parse(&[]), None);
+
+    assert_eq!(MwmHints::parse(&[0x2]), Some(MwmHints::default()));
+
+    assert_eq!(
+        MwmHints::parse(&[0x3, 0x0, 0x0]),
+        Some(MwmHints {
+            functions: Some(MwmFunctionsHint::empty()),
+            decorations: Some(MwmDecorationsHint::empty()),
+            input_mode: None,
+            status: None,
+        })
+    );
+
+    assert_eq!(
+        MwmHints::parse(&[
+            0x7,
+            MwmFunctionsHint::RESIZE.bits(),
+            MwmDecorationsHint::TITLE.bits(),
+            1
+        ]),
+        Some(MwmHints {
+            functions: Some(MwmFunctionsHint::RESIZE),
+            decorations: Some(MwmDecorationsHint::TITLE),
+            input_mode: Some(MwmInputMode::PrimaryApplicationModal),
+            status: None,
+        })
+    );
+
+    assert_eq!(
+        MwmHints::parse(&[
+            0x8000_000f,
+            MwmFunctionsHint::MOVE.bits(),
+            0,
+            2,
+            MwmStatusHint::TEAROFF_WINDOW.bits(),
+            999,
+        ]),
+        Some(MwmHints {
+            functions: Some(MwmFunctionsHint::MOVE),
+            decorations: Some(MwmDecorationsHint::empty()),
+            input_mode: Some(MwmInputMode::SystemModal),
+            status: Some(MwmStatusHint::TEAROFF_WINDOW),
+        })
+    );
+
+    assert_eq!(
+        MwmHints::parse(&[0x4, 0, 0, 99, 0]),
+        Some(MwmHints {
+            functions: None,
+            decorations: None,
+            input_mode: None,
+            status: None,
+        })
+    );
+}
+
+#[test]
+fn reparent_notify_tracks_and_destroys_windows() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let root = harness.root();
+    let host = harness.create_test_window(root, false);
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.new_windows.iter().any(|w| w.window_id() == host)
+    });
+
+    // A child window created under `host` is not a root child and must not be tracked yet.
+    let child = harness.create_test_window(host, false);
+    harness.pump(Duration::from_millis(50));
+    assert!(!harness.state.new_windows.iter().any(|w| w.window_id() == child));
+
+    // Reparenting `child` to `root` must start tracking it as a new X11Surface.
+    harness
+        .client_conn
+        .reparent_window(child, root, 0, 0)
+        .expect("reparent child to root");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.new_windows.iter().any(|w| w.window_id() == child)
+    });
+
+    // Mapping `child` causes X11Wm to reparent it into its own frame; that must not destroy it.
+    harness.client_conn.map_window(child).expect("map child");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| s.mapped_windows.contains(&child));
+    assert!(!harness.state.destroyed_windows.contains(&child));
+
+    // Reparenting `child` away from root/frame into `host` must tear it down cleanly without stealing it back.
+    harness
+        .client_conn
+        .reparent_window(child, host, 0, 0)
+        .expect("reparent child back into host");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.unmapped_windows.contains(&child) && s.destroyed_windows.contains(&child)
+    });
+    assert!(
+        !harness
+            .state
+            .xwm
+            .as_ref()
+            .unwrap()
+            .windows
+            .iter()
+            .any(|w| w.window_id() == child)
+    );
+    let tree = harness
+        .client_conn
+        .query_tree(child)
+        .expect("query_tree")
+        .reply()
+        .expect("reply");
+    assert_eq!(tree.parent, host);
+}
+
+#[test]
+fn deleted_or_empty_properties_reset_to_defaults() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+    let win = harness.create_test_window(root, false);
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.new_windows.iter().any(|w| w.window_id() == win)
+    });
+    let surface = harness
+        .state
+        .new_windows
+        .iter()
+        .find(|w| w.window_id() == win)
+        .unwrap()
+        .clone();
+
+    // 1. 3-element _MOTIF_WM_HINTS sets decorations=empty, then empty array and delete reset to default.
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._MOTIF_WM_HINTS,
+            atoms._MOTIF_WM_HINTS,
+            &[0x2, 0, 0],
+        )
+        .expect("set 3-u32 _MOTIF_WM_HINTS");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| surface.is_decorated());
+
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._MOTIF_WM_HINTS,
+            atoms._MOTIF_WM_HINTS,
+            &[],
+        )
+        .expect("set empty _MOTIF_WM_HINTS");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| {
+        surface.motif_hints() == MwmHints::default()
+    });
+
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._MOTIF_WM_HINTS,
+            atoms._MOTIF_WM_HINTS,
+            &[0x2, 0, 0],
+        )
+        .expect("re-set _MOTIF_WM_HINTS");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| surface.is_decorated());
+
+    harness
+        .client_conn
+        .delete_property(win, atoms._MOTIF_WM_HINTS)
+        .expect("delete _MOTIF_WM_HINTS");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| {
+        surface.motif_hints() == MwmHints::default()
+    });
+
+    // 2. WM_PROTOCOLS resets to empty when deleted.
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms.WM_PROTOCOLS,
+            AtomEnum::ATOM,
+            &[atoms.WM_TAKE_FOCUS, atoms._NET_WM_PING],
+        )
+        .expect("set WM_PROTOCOLS");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| {
+        surface.input_model() == WmInputModel::LocallyActive
+    });
+
+    harness
+        .client_conn
+        .delete_property(win, atoms.WM_PROTOCOLS)
+        .expect("delete WM_PROTOCOLS");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| {
+        surface.input_model() == WmInputModel::Passive
+    });
+
+    // 3. _NET_WM_WINDOW_OPACITY resets to None when deleted.
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_WINDOW_OPACITY,
+            AtomEnum::CARDINAL,
+            &[0x8000_0000],
+        )
+        .expect("set _NET_WM_WINDOW_OPACITY");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| surface.opacity() == Some(0x8000_0000));
+
+    harness
+        .client_conn
+        .delete_property(win, atoms._NET_WM_WINDOW_OPACITY)
+        .expect("delete _NET_WM_WINDOW_OPACITY");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |_| surface.opacity().is_none());
 }

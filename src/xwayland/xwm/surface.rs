@@ -1661,7 +1661,7 @@ impl X11Surface {
 
     fn update_motif_hints(&self) -> Result<(), ConnectionError> {
         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let Some(hints) = (match conn
+        let hints = match conn
             .get_property(
                 false,
                 self.window,
@@ -1672,17 +1672,16 @@ impl X11Surface {
             )?
             .reply_unchecked()
         {
-            Ok(Some(reply)) => reply.value32().map(|vals| vals.collect::<Vec<_>>()),
-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(()),
+            Ok(Some(reply)) => reply
+                .value32()
+                .and_then(|vals| MwmHints::parse(&vals.collect::<Vec<_>>()))
+                .unwrap_or_default(),
+            Ok(None) | Err(ConnectionError::ParseError(_)) => MwmHints::default(),
             Err(err) => return Err(err),
-        }) else {
-            return Ok(());
         };
 
-        if let Some(hints) = MwmHints::parse(&hints) {
-            let mut state = self.state.lock().unwrap();
-            state.motif_hints = hints;
-        }
+        let mut state = self.state.lock().unwrap();
+        state.motif_hints = hints;
         Ok(())
     }
 
@@ -1703,10 +1702,9 @@ impl X11Surface {
     }
 
     fn update_opacity(&self) -> Result<(), ConnectionError> {
-        if let Some(opacity) = self.read_window_property_u32(self.atoms._NET_WM_WINDOW_OPACITY)? {
-            let mut state = self.state.lock().unwrap();
-            state.opacity = Some(opacity);
-        }
+        let opacity = self.read_window_property_u32(self.atoms._NET_WM_WINDOW_OPACITY)?;
+        let mut state = self.state.lock().unwrap();
+        state.opacity = opacity;
         Ok(())
     }
 
@@ -1761,7 +1759,7 @@ impl X11Surface {
 
     fn update_protocols(&self) -> Result<(), ConnectionError> {
         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let Some(protocols) = (match conn
+        let protocols = match conn
             .get_property(
                 false,
                 self.window,
@@ -1772,11 +1770,12 @@ impl X11Surface {
             )?
             .reply_unchecked()
         {
-            Ok(Some(reply)) => reply.value32().map(|vals| vals.collect::<Vec<_>>()),
-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(()),
+            Ok(Some(reply)) => reply
+                .value32()
+                .map(|vals| vals.collect::<Vec<_>>())
+                .unwrap_or_default(),
+            Ok(None) | Err(ConnectionError::ParseError(_)) => Vec::new(),
             Err(err) => return Err(err),
-        }) else {
-            return Ok(());
         };
 
         let mut state = self.state.lock().unwrap();

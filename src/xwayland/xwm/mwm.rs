@@ -110,31 +110,29 @@ impl TryFrom<u32> for MwmInputMode {
 
 impl MwmHints {
     pub(super) fn parse(data: &[u32]) -> Option<MwmHints> {
-        match data {
-            [flags, functions, decorations, input_mode, status] => {
-                let flags = MwmHintsFlags::from_bits(*flags)?;
-                let functions = flags
-                    .contains(MwmHintsFlags::FUNCTIONS)
-                    .then(|| MwmFunctionsHint::from_bits_truncate(*functions));
-                let decorations = flags
-                    .contains(MwmHintsFlags::DECORATIONS)
-                    .then(|| MwmDecorationsHint::from_bits_truncate(*decorations));
-                let input_mode = flags
-                    .contains(MwmHintsFlags::INPUT_MODE)
-                    .then(|| MwmInputMode::try_from(*input_mode).ok())
-                    .flatten();
-                let status = flags
-                    .contains(MwmHintsFlags::STATUS)
-                    .then(|| MwmStatusHint::from_bits_truncate(*status));
+        let flags = MwmHintsFlags::from_bits_truncate(*data.first()?);
+        let functions = flags
+            .contains(MwmHintsFlags::FUNCTIONS)
+            .then(|| data.get(1).copied().map(MwmFunctionsHint::from_bits_truncate))
+            .flatten();
+        let decorations = flags
+            .contains(MwmHintsFlags::DECORATIONS)
+            .then(|| data.get(2).copied().map(MwmDecorationsHint::from_bits_truncate))
+            .flatten();
+        let input_mode = flags
+            .contains(MwmHintsFlags::INPUT_MODE)
+            .then(|| data.get(3).copied().and_then(|v| MwmInputMode::try_from(v).ok()))
+            .flatten();
+        let status = flags
+            .contains(MwmHintsFlags::STATUS)
+            .then(|| data.get(4).copied().map(MwmStatusHint::from_bits_truncate))
+            .flatten();
 
-                Some(Self {
-                    functions,
-                    decorations,
-                    input_mode,
-                    status,
-                })
-            }
-            _ => None,
-        }
+        Some(Self {
+            functions,
+            decorations,
+            input_mode,
+            status,
+        })
     }
 }
