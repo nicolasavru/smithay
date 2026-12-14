@@ -967,7 +967,7 @@ impl X11Wm {
             screen.root,
             atoms._NET_ACTIVE_WINDOW,
             AtomEnum::WINDOW,
-            &[0],
+            &[screen.root],
         )?;
         conn.change_property32(
             PropMode::REPLACE,
@@ -2526,12 +2526,14 @@ where
             if n.event == xwm.screen.root
                 && matches!(n.detail, NotifyDetail::NONE | NotifyDetail::POINTER_ROOT) =>
         {
+            // Write the root window rather than `NONE` (0): some X11 clients (notably Wine)
+            // ignore a `0` value when detecting focus loss to a non-X11 window.
             conn.change_property32(
                 PropMode::REPLACE,
                 xwm.screen.root,
                 xwm.atoms._NET_ACTIVE_WINDOW,
                 AtomEnum::WINDOW,
-                &[x11rb::NONE],
+                &[xwm.screen.root],
             )?;
         }
         Event::FocusIn(n)

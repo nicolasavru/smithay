@@ -1057,3 +1057,64 @@ fn send_selection_stall_timeout_unblocks_queue() {
     }
     assert_eq!(out2, b"recovered");
 }
+
+#[test]
+fn net_active_window_uses_root_when_unfocused() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+
+    let read_active_window = |conn: &RustConnection| -> Option<X11Window> {
+        conn.get_property(false, root, atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, 0, 1)
+            .expect("get _NET_ACTIVE_WINDOW")
+            .reply()
+            .expect("reply")
+            .value32()
+            .and_then(|mut it| it.next())
+    };
+
+    assert_eq!(read_active_window(&harness.client_conn), Some(root));
+
+    let win = harness.create_test_window(root, false);
+    harness.client_conn.map_window(win).expect("map window");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.new_windows
+            .iter()
+            .any(|w| w.window_id() == win && w.mapped_window_id().is_some())
+    });
+
+    // Focus the mapped window and verify _NET_ACTIVE_WINDOW updates to `win`.
+    harness
+        .client_conn
+        .set_input_focus(InputFocus::NONE, win, x11rb::CURRENT_TIME)
+        .expect("focus window");
+    harness.client_conn.flush().expect("flush");
+    let dl = Instant::now() + Duration::from_secs(2);
+    while read_active_window(&harness.client_conn) != Some(win) {
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for _NET_ACTIVE_WINDOW == win"
+        );
+        harness.pump(Duration::from_millis(10));
+    }
+
+    // Clear X11 focus to NONE (simulating focus moving to a native Wayland window).
+    harness
+        .client_conn
+        .set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+        .expect("unfocus X11");
+    harness.client_conn.flush().expect("flush");
+    let dl = Instant::now() + Duration::from_secs(2);
+    while read_active_window(&harness.client_conn) != Some(root) {
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for _NET_ACTIVE_WINDOW == root (got {:?})",
+            read_active_window(&harness.client_conn),
+        );
+        harness.pump(Duration::from_millis(10));
+    }
+}
