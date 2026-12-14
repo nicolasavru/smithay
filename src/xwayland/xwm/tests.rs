@@ -47,6 +47,10 @@ struct TestState {
     xwm: Option<X11Wm>,
     new_windows: Vec<X11Surface>,
     fullscreen_requests: Vec<X11Window>,
+    maximize_requests: Vec<X11Window>,
+    unmaximize_requests: Vec<X11Window>,
+    modal_requests: Vec<X11Window>,
+    above_requests: Vec<X11Window>,
     new_selections: Vec<(SelectionTarget, Vec<String>)>,
     cleared_selections: Vec<SelectionTarget>,
     disconnected: bool,
@@ -67,6 +71,10 @@ impl TestState {
             xwm: None,
             new_windows: Vec::new(),
             fullscreen_requests: Vec::new(),
+            maximize_requests: Vec::new(),
+            unmaximize_requests: Vec::new(),
+            modal_requests: Vec::new(),
+            above_requests: Vec::new(),
             new_selections: Vec::new(),
             cleared_selections: Vec::new(),
             disconnected: false,
@@ -169,6 +177,24 @@ impl XwmHandler for TestState {
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         self.fullscreen_requests.push(window.window_id());
+    }
+
+    fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.maximize_requests.push(window.window_id());
+        let _ = window.set_maximized(true);
+    }
+
+    fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.unmaximize_requests.push(window.window_id());
+        let _ = window.set_maximized(false);
+    }
+
+    fn modal_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.modal_requests.push(window.window_id());
+    }
+
+    fn above_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.above_requests.push(window.window_id());
     }
 
     fn send_selection(&mut self, _xwm: XwmId, _selection: SelectionTarget, _mime_type: String, _fd: OwnedFd) {
@@ -1117,4 +1143,206 @@ fn net_active_window_uses_root_when_unfocused() {
         );
         harness.pump(Duration::from_millis(10));
     }
+}
+
+fn dummy_atoms() -> Atoms {
+    Atoms {
+        WL_SURFACE_ID: 1,
+        WL_SURFACE_SERIAL: 2,
+        _SMITHAY_CLOSE_CONNECTION: 3,
+        UTF8_STRING: 4,
+        TEXT: 5,
+        WM_NAME: 6,
+        WM_HINTS: 7,
+        WM_PROTOCOLS: 8,
+        WM_TAKE_FOCUS: 9,
+        WM_DELETE_WINDOW: 10,
+        WM_CHANGE_STATE: 11,
+        _NET_WM_NAME: 12,
+        _NET_WM_MOVERESIZE: 13,
+        _NET_WM_PID: 14,
+        _NET_WM_WINDOW_OPACITY: 15,
+        _NET_WM_WINDOW_TYPE: 16,
+        _NET_WM_WINDOW_TYPE_COMBO: 17,
+        _NET_WM_WINDOW_TYPE_DESKTOP: 18,
+        _NET_WM_WINDOW_TYPE_DND: 19,
+        _NET_WM_WINDOW_TYPE_DOCK: 20,
+        _NET_WM_WINDOW_TYPE_DROPDOWN_MENU: 21,
+        _NET_WM_WINDOW_TYPE_DIALOG: 22,
+        _NET_WM_WINDOW_TYPE_MENU: 23,
+        _NET_WM_WINDOW_TYPE_NOTIFICATION: 24,
+        _NET_WM_WINDOW_TYPE_NORMAL: 25,
+        _NET_WM_WINDOW_TYPE_POPUP_MENU: 26,
+        _NET_WM_WINDOW_TYPE_SPLASH: 27,
+        _NET_WM_WINDOW_TYPE_TOOLBAR: 28,
+        _NET_WM_WINDOW_TYPE_TOOLTIP: 29,
+        _NET_WM_WINDOW_TYPE_UTILITY: 30,
+        _NET_WM_STATE_MODAL: 31,
+        _NET_WM_OPAQUE_REGION: 32,
+        _MOTIF_WM_HINTS: 33,
+        _NET_STARTUP_ID: 34,
+        _GTK_FRAME_EXTENTS: 35,
+        WM_S0: 36,
+        WM_STATE: 37,
+        _NET_WM_CM_S0: 38,
+        _NET_SUPPORTED: 39,
+        _NET_ACTIVE_WINDOW: 40,
+        _NET_CLIENT_LIST: 41,
+        _NET_CLIENT_LIST_STACKING: 42,
+        _NET_WM_PING: 43,
+        _NET_WM_STATE: 44,
+        _NET_WM_STATE_MAXIMIZED_VERT: 45,
+        _NET_WM_STATE_MAXIMIZED_HORZ: 46,
+        _NET_WM_STATE_HIDDEN: 47,
+        _NET_WM_STATE_FULLSCREEN: 48,
+        _NET_WM_STATE_DEMANDS_ATTENTION: 49,
+        _NET_WM_STATE_FOCUSED: 50,
+        _NET_WM_STATE_ABOVE: 51,
+        _NET_WM_STATE_BELOW: 52,
+        _NET_WM_STATE_SHADED: 53,
+        _NET_WM_STATE_SKIP_TASKBAR: 54,
+        _NET_WM_STATE_SKIP_PAGER: 55,
+        _NET_WM_STATE_STICKY: 56,
+        _NET_WM_SYNC_REQUEST: 57,
+        _NET_WM_SYNC_REQUEST_COUNTER: 58,
+        _NET_SHOWING_DESKTOP: 59,
+        _NET_SUPPORTING_WM_CHECK: 60,
+        _XSETTINGS_SETTINGS: 61,
+        _XWAYLAND_ALLOW_COMMITS: 62,
+        _WL_SELECTION: 63,
+        CLIPBOARD_MANAGER: 64,
+        CLIPBOARD: 65,
+        PRIMARY: 66,
+        TARGETS: 67,
+        TIMESTAMP: 68,
+        INCR: 69,
+        DELETE: 70,
+        MULTIPLE: 71,
+        SAVE_TARGETS: 72,
+        _XSETTINGS_S0: 73,
+        XdndSelection: 74,
+        XdndAware: 75,
+        XdndStatus: 76,
+        XdndPosition: 77,
+        XdndEnter: 78,
+        XdndLeave: 79,
+        XdndDrop: 80,
+        XdndFinished: 81,
+        XdndProxy: 82,
+        XdndTypeList: 83,
+        XdndActionMove: 84,
+        XdndActionCopy: 85,
+        XdndActionAsk: 86,
+        XdndActionPrivate: 87,
+    }
+}
+
+#[test]
+fn decode_net_wm_state_changes_handles_single_axis_and_dual_atoms() {
+    let a = dummy_atoms();
+
+    assert_eq!(
+        decode_net_wm_state_changes(
+            &a,
+            [a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT]
+        )
+        .as_slice(),
+        &[NetWmStateChange::Maximize]
+    );
+    assert_eq!(
+        decode_net_wm_state_changes(
+            &a,
+            [a._NET_WM_STATE_MAXIMIZED_VERT, a._NET_WM_STATE_MAXIMIZED_HORZ]
+        )
+        .as_slice(),
+        &[NetWmStateChange::Maximize]
+    );
+    assert_eq!(
+        decode_net_wm_state_changes(&a, [a._NET_WM_STATE_MAXIMIZED_HORZ, 0]).as_slice(),
+        &[NetWmStateChange::Maximize]
+    );
+    assert_eq!(
+        decode_net_wm_state_changes(&a, [0, a._NET_WM_STATE_MAXIMIZED_VERT]).as_slice(),
+        &[NetWmStateChange::Maximize]
+    );
+    assert_eq!(
+        decode_net_wm_state_changes(&a, [a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_ABOVE]).as_slice(),
+        &[NetWmStateChange::Fullscreen, NetWmStateChange::Above]
+    );
+    assert_eq!(
+        decode_net_wm_state_changes(&a, [a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MODAL]).as_slice(),
+        &[NetWmStateChange::Maximize, NetWmStateChange::Modal]
+    );
+    assert_eq!(
+        decode_net_wm_state_changes(&a, [a._NET_WM_STATE_ABOVE, a._NET_WM_STATE_ABOVE]).as_slice(),
+        &[NetWmStateChange::Above]
+    );
+    assert!(decode_net_wm_state_changes(&a, [0, 0]).is_empty());
+}
+
+#[test]
+fn net_wm_state_single_axis_maximize_and_multi_atom() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+    let win = harness.create_test_window(root, false);
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.new_windows.iter().any(|w| w.window_id() == win)
+    });
+
+    let send_state = |conn: &RustConnection, action: u32, atom1: u32, atom2: u32| {
+        let msg = ClientMessageEvent::new(32, win, atoms._NET_WM_STATE, [action, atom1, atom2, 1, 0]);
+        conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            msg,
+        )
+        .expect("send _NET_WM_STATE");
+        conn.flush().expect("flush");
+    };
+
+    // Single-axis HORZ maximize.
+    send_state(&harness.client_conn, 1, atoms._NET_WM_STATE_MAXIMIZED_HORZ, 0);
+    harness.dispatch_until(Duration::from_secs(2), |s| s.maximize_requests.len() == 1);
+
+    // Single-axis VERT unmaximize.
+    send_state(&harness.client_conn, 0, atoms._NET_WM_STATE_MAXIMIZED_VERT, 0);
+    harness.dispatch_until(Duration::from_secs(2), |s| s.unmaximize_requests.len() == 1);
+
+    // Combined HORZ + VERT must deduplicate to a single maximize_request.
+    send_state(
+        &harness.client_conn,
+        1,
+        atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+        atoms._NET_WM_STATE_MAXIMIZED_VERT,
+    );
+    harness.dispatch_until(Duration::from_secs(2), |s| s.maximize_requests.len() == 2);
+    harness.pump(Duration::from_millis(40));
+    assert_eq!(harness.state.maximize_requests.len(), 2);
+
+    // Two distinct states in one message must both dispatch.
+    send_state(
+        &harness.client_conn,
+        1,
+        atoms._NET_WM_STATE_FULLSCREEN,
+        atoms._NET_WM_STATE_MODAL,
+    );
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.fullscreen_requests.as_slice() == [win] && s.modal_requests.as_slice() == [win]
+    });
+
+    // Duplicate identical atom must deduplicate to a single callback.
+    send_state(
+        &harness.client_conn,
+        1,
+        atoms._NET_WM_STATE_ABOVE,
+        atoms._NET_WM_STATE_ABOVE,
+    );
+    harness.dispatch_until(Duration::from_secs(2), |s| s.above_requests.len() == 1);
+    harness.pump(Duration::from_millis(40));
+    assert_eq!(harness.state.above_requests.len(), 1);
 }

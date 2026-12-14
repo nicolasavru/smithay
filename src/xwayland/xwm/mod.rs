@@ -2664,15 +2664,12 @@ where
                             .map(|reply| String::from_utf8(reply.name)),
                     );
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+                        let changes = decode_net_wm_state_changes(&xwm.atoms, [data[1], data[2]]);
                         drop(_guard);
-                        match &data[1..=2] {
-                            &[x, y]
-                                if (x == xwm.atoms._NET_WM_STATE_MAXIMIZED_HORZ
-                                    && y == xwm.atoms._NET_WM_STATE_MAXIMIZED_VERT)
-                                    || (x == xwm.atoms._NET_WM_STATE_MAXIMIZED_VERT
-                                        && y == xwm.atoms._NET_WM_STATE_MAXIMIZED_HORZ) =>
-                            {
-                                match data[0] {
+                        for change in changes {
+                            let surface = surface.clone();
+                            match change {
+                                NetWmStateChange::Maximize => match data[0] {
                                     0 => {
                                         if surface.is_maximized() {
                                             state.unmaximize_request(xwm_id, surface)
@@ -2691,10 +2688,8 @@ where
                                         }
                                     }
                                     _ => {}
-                                }
-                            }
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_FULLSCREEN) => {
-                                match data[0] {
+                                },
+                                NetWmStateChange::Fullscreen => match data[0] {
                                     0 => state.unfullscreen_request(xwm_id, surface),
                                     1 => state.fullscreen_request(xwm_id, surface),
                                     2 => {
@@ -2705,70 +2700,68 @@ where
                                         }
                                     }
                                     _ => {}
-                                }
-                            }
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_MODAL) => match data[0] {
-                                0 => state.unmodal_request(xwm_id, surface),
-                                1 => state.modal_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_modal() {
-                                        state.unmodal_request(xwm_id, surface)
-                                    } else {
-                                        state.modal_request(xwm_id, surface)
+                                },
+                                NetWmStateChange::Modal => match data[0] {
+                                    0 => state.unmodal_request(xwm_id, surface),
+                                    1 => state.modal_request(xwm_id, surface),
+                                    2 => {
+                                        if surface.is_modal() {
+                                            state.unmodal_request(xwm_id, surface)
+                                        } else {
+                                            state.modal_request(xwm_id, surface)
+                                        }
                                     }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_ABOVE) => match data[0] {
-                                0 => state.unabove_request(xwm_id, surface),
-                                1 => state.above_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_above() {
-                                        state.unabove_request(xwm_id, surface)
-                                    } else {
-                                        state.above_request(xwm_id, surface)
+                                    _ => {}
+                                },
+                                NetWmStateChange::Above => match data[0] {
+                                    0 => state.unabove_request(xwm_id, surface),
+                                    1 => state.above_request(xwm_id, surface),
+                                    2 => {
+                                        if surface.is_above() {
+                                            state.unabove_request(xwm_id, surface)
+                                        } else {
+                                            state.above_request(xwm_id, surface)
+                                        }
                                     }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_BELOW) => match data[0] {
-                                0 => state.unbelow_request(xwm_id, surface),
-                                1 => state.below_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_below() {
-                                        state.unbelow_request(xwm_id, surface)
-                                    } else {
-                                        state.below_request(xwm_id, surface)
+                                    _ => {}
+                                },
+                                NetWmStateChange::Below => match data[0] {
+                                    0 => state.unbelow_request(xwm_id, surface),
+                                    1 => state.below_request(xwm_id, surface),
+                                    2 => {
+                                        if surface.is_below() {
+                                            state.unbelow_request(xwm_id, surface)
+                                        } else {
+                                            state.below_request(xwm_id, surface)
+                                        }
                                     }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_STICKY) => match data[0] {
-                                0 => state.unstick_request(xwm_id, surface),
-                                1 => state.stick_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_sticky() {
-                                        state.unstick_request(xwm_id, surface)
-                                    } else {
-                                        state.stick_request(xwm_id, surface)
+                                    _ => {}
+                                },
+                                NetWmStateChange::Sticky => match data[0] {
+                                    0 => state.unstick_request(xwm_id, surface),
+                                    1 => state.stick_request(xwm_id, surface),
+                                    2 => {
+                                        if surface.is_sticky() {
+                                            state.unstick_request(xwm_id, surface)
+                                        } else {
+                                            state.stick_request(xwm_id, surface)
+                                        }
                                     }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_SHADED) => match data[0] {
-                                0 => state.unshade_request(xwm_id, surface),
-                                1 => state.shade_request(xwm_id, surface),
-                                2 => {
-                                    if surface.is_shaded() {
-                                        state.unshade_request(xwm_id, surface)
-                                    } else {
-                                        state.shade_request(xwm_id, surface)
+                                    _ => {}
+                                },
+                                NetWmStateChange::Shaded => match data[0] {
+                                    0 => state.unshade_request(xwm_id, surface),
+                                    1 => state.shade_request(xwm_id, surface),
+                                    2 => {
+                                        if surface.is_shaded() {
+                                            state.unshade_request(xwm_id, surface)
+                                        } else {
+                                            state.shade_request(xwm_id, surface)
+                                        }
                                     }
-                                }
-                                _ => {}
-                            },
-                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_DEMANDS_ATTENTION) => {
-                                match data[0] {
+                                    _ => {}
+                                },
+                                NetWmStateChange::DemandsAttention => match data[0] {
                                     0 => state.undemands_attention_request(xwm_id, surface),
                                     1 => state.demands_attention_request(xwm_id, surface),
                                     2 => {
@@ -2779,9 +2772,8 @@ where
                                         }
                                     }
                                     _ => {}
-                                }
+                                },
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -2959,6 +2951,44 @@ where
     }
     conn.flush()?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetWmStateChange {
+    Maximize,
+    Fullscreen,
+    Modal,
+    Above,
+    Below,
+    Sticky,
+    Shaded,
+    DemandsAttention,
+}
+
+fn decode_net_wm_state_changes(
+    atoms: &Atoms,
+    state_atoms: [u32; 2],
+) -> smallvec::SmallVec<[NetWmStateChange; 2]> {
+    let mut changes = smallvec::SmallVec::new();
+    for atom in state_atoms {
+        let change = match atom {
+            x if x == atoms._NET_WM_STATE_MAXIMIZED_HORZ || x == atoms._NET_WM_STATE_MAXIMIZED_VERT => {
+                NetWmStateChange::Maximize
+            }
+            x if x == atoms._NET_WM_STATE_FULLSCREEN => NetWmStateChange::Fullscreen,
+            x if x == atoms._NET_WM_STATE_MODAL => NetWmStateChange::Modal,
+            x if x == atoms._NET_WM_STATE_ABOVE => NetWmStateChange::Above,
+            x if x == atoms._NET_WM_STATE_BELOW => NetWmStateChange::Below,
+            x if x == atoms._NET_WM_STATE_STICKY => NetWmStateChange::Sticky,
+            x if x == atoms._NET_WM_STATE_SHADED => NetWmStateChange::Shaded,
+            x if x == atoms._NET_WM_STATE_DEMANDS_ATTENTION => NetWmStateChange::DemandsAttention,
+            _ => continue,
+        };
+        if !changes.contains(&change) {
+            changes.push(change);
+        }
+    }
+    changes
 }
 
 fn send_configure_notify(
