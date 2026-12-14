@@ -405,6 +405,7 @@ pub enum OutgoingAction {
     Done,
     DoneReading,
     WaitForReadable,
+    WaitForPropertyDelete,
 }
 
 pub fn read_selection_callback(
@@ -414,13 +415,19 @@ pub fn read_selection_callback(
     transfer: &mut OutgoingTransfer,
 ) -> Result<OutgoingAction, ReplyOrIdError> {
     let mut buf = [0; INCR_CHUNK_SIZE];
-    let Ok(len) = rustix::io::read(fd, &mut buf) else {
-        debug!(
-            requestor = transfer.request.requestor,
-            "File descriptor closed, aborting transfer."
-        );
-        send_selection_notify_resp(conn, &transfer.request, false)?;
-        return Ok(OutgoingAction::Done);
+    let len = match rustix::io::read(fd, &mut buf) {
+        Ok(len) => len,
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+            return Ok(OutgoingAction::WaitForReadable);
+        }
+        Err(_) => {
+            debug!(
+                requestor = transfer.request.requestor,
+                "File descriptor closed, aborting transfer."
+            );
+            send_selection_notify_resp(conn, &transfer.request, false)?;
+            return Ok(OutgoingAction::Done);
+        }
     };
     trace!(
         requestor = transfer.request.requestor,
@@ -478,6 +485,8 @@ pub fn read_selection_callback(
             send_selection_notify_resp(conn, &transfer.request, true)?;
             Ok(OutgoingAction::Done)
         }
+    } else if transfer.property_set && transfer.source_data.len() >= INCR_CHUNK_SIZE {
+        Ok(OutgoingAction::WaitForPropertyDelete)
     } else {
         Ok(OutgoingAction::WaitForReadable)
     } // nothing to be done, buffered the bytes

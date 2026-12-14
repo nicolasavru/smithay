@@ -2431,6 +2431,9 @@ where
                                         Ok(OutgoingAction::WaitForReadable) => {
                                             return Ok(PostAction::Continue);
                                         } // transfer ongoing
+                                        Ok(OutgoingAction::WaitForPropertyDelete) => {
+                                            return Ok(PostAction::Disable);
+                                        } // pause reads until X11 requestor deletes property
                                         Ok(OutgoingAction::Done) => {
                                             let _ = transfer.token.take();
                                             selection.outgoing.remove(&requestor);
@@ -2593,7 +2596,13 @@ where
                                 // done
                                 selection.outgoing.remove(&requestor);
                             }
+                        } else if len >= INCR_CHUNK_SIZE {
+                            transfer.flush_property_on_delete = true;
+                        } else if let Some(token) = transfer.token.as_ref() {
+                            let _ = loop_handle.enable(token);
                         }
+                    } else if let Some(token) = transfer.token.as_ref() {
+                        let _ = loop_handle.enable(token);
                     }
                 }
             }

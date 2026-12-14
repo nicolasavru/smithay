@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    io::Read as _,
+    io::{Read as _, Write as _},
     os::fd::OwnedFd,
     process::{Command, Stdio},
     sync::{
@@ -68,6 +68,8 @@ struct TestState {
     above_requests: Vec<X11Window>,
     new_selections: Vec<(SelectionTarget, Vec<String>)>,
     cleared_selections: Vec<SelectionTarget>,
+    outgoing_payload: Option<Arc<Vec<u8>>>,
+    outgoing_writer: Option<std::thread::JoinHandle<()>>,
     disconnected: bool,
 }
 
@@ -96,6 +98,8 @@ impl TestState {
             above_requests: Vec::new(),
             new_selections: Vec::new(),
             cleared_selections: Vec::new(),
+            outgoing_payload: None,
+            outgoing_writer: None,
             disconnected: false,
         }
     }
@@ -224,7 +228,20 @@ impl XwmHandler for TestState {
         self.above_requests.push(window.window_id());
     }
 
-    fn send_selection(&mut self, _xwm: XwmId, _selection: SelectionTarget, _mime_type: String, _fd: OwnedFd) {
+    fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
+        self.outgoing_payload.is_some()
+    }
+
+    fn send_selection(&mut self, _xwm: XwmId, _selection: SelectionTarget, _mime_type: String, fd: OwnedFd) {
+        if let Some(payload) = self.outgoing_payload.clone() {
+            // Reset blocking mode on the writer side so write_all blocks naturally under backpressure.
+            let _ = rustix::fs::fcntl_setfl(&fd, OFlags::WRONLY);
+            let handle = std::thread::spawn(move || {
+                let mut file = std::fs::File::from(fd);
+                let _ = file.write_all(&payload);
+            });
+            self.outgoing_writer = Some(handle);
+        }
     }
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
@@ -1930,4 +1947,170 @@ fn deleted_or_empty_properties_reset_to_defaults() {
         .expect("delete _NET_WM_WINDOW_OPACITY");
     harness.client_conn.flush().expect("flush");
     harness.dispatch_until(Duration::from_secs(2), |_| surface.opacity().is_none());
+}
+
+#[test]
+fn outgoing_incr_transfer_applies_pipe_backpressure() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+    let req_win = harness.create_test_window(root, false);
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.new_windows.iter().any(|w| w.window_id() == req_win)
+    });
+    harness
+        .client_conn
+        .change_window_attributes(
+            req_win,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .expect("select property change");
+    harness.client_conn.flush().expect("flush");
+
+    let payload_len: usize = 2 * 1024 * 1024;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+        .collect();
+    harness.state.outgoing_payload = Some(Arc::new(payload.clone()));
+
+    let mime = "application/octet-stream";
+    let target_atom = harness
+        .client_conn
+        .intern_atom(false, mime.as_bytes())
+        .expect("intern mime")
+        .reply()
+        .expect("reply")
+        .atom;
+    let prop_atom = harness
+        .client_conn
+        .intern_atom(false, b"TEST_OUTGOING_INCR")
+        .expect("intern prop")
+        .reply()
+        .expect("reply")
+        .atom;
+
+    let proxy_win = *harness.state.xwm.as_ref().unwrap().clipboard.window;
+    harness
+        .state
+        .xwm
+        .as_mut()
+        .unwrap()
+        .new_selection(SelectionTarget::Clipboard, Some(vec![mime.to_string()]))
+        .expect("claim clipboard");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.xwm.as_ref().unwrap().clipboard.owner == proxy_win
+    });
+
+    harness
+        .client_conn
+        .convert_selection(
+            req_win,
+            atoms.CLIPBOARD,
+            target_atom,
+            prop_atom,
+            x11rb::CURRENT_TIME,
+        )
+        .expect("convert_selection");
+    harness.client_conn.flush().expect("flush");
+
+    // Wait for SelectionNotify announcing INCR.
+    let dl = Instant::now() + Duration::from_secs(2);
+    let mut got_notify = false;
+    while !got_notify {
+        assert!(Instant::now() < dl, "timed out waiting for SelectionNotify(INCR)");
+        harness.pump(Duration::from_millis(10));
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::SelectionNotify(sn) = ev {
+                assert_eq!(sn.property, prop_atom);
+                got_notify = true;
+            }
+        }
+    }
+    let incr_prop = harness
+        .client_conn
+        .get_property(false, req_win, prop_atom, AtomEnum::ANY, 0, 1)
+        .expect("get INCR prop")
+        .reply()
+        .expect("reply");
+    assert_eq!(incr_prop.type_, atoms.INCR);
+
+    // Stall without deleting the property while the Wayland writer tries to push 2 MiB.
+    // Backpressure must keep buffered source_data bounded near INCR_CHUNK_SIZE (< 2 * INCR_CHUNK_SIZE).
+    harness.pump(Duration::from_millis(150));
+    let buffered = harness
+        .state
+        .xwm
+        .as_ref()
+        .unwrap()
+        .clipboard
+        .outgoing
+        .get(&req_win)
+        .expect("outgoing transfer active")
+        .source_data
+        .len();
+    assert!(
+        buffered < 2 * INCR_CHUNK_SIZE,
+        "expected backpressure to cap outgoing buffer below 2 * INCR_CHUNK_SIZE, got {buffered} bytes"
+    );
+
+    // Now delete the INCR marker and drain all chunks to verify full transfer completion.
+    harness
+        .client_conn
+        .delete_property(req_win, prop_atom)
+        .expect("delete INCR marker");
+    harness.client_conn.flush().expect("flush");
+
+    let mut received = Vec::with_capacity(payload_len);
+    let dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < dl,
+            "timed out draining INCR transfer (received {} / {} bytes)",
+            received.len(),
+            payload_len,
+        );
+        harness.pump(Duration::from_millis(5));
+        let mut done = false;
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::PropertyNotify(pn) = ev {
+                if pn.window == req_win && pn.atom == prop_atom && pn.state == Property::NEW_VALUE {
+                    let chunk = harness
+                        .client_conn
+                        .get_property(true, req_win, prop_atom, AtomEnum::ANY, 0, 0x1fffffff)
+                        .expect("get INCR chunk")
+                        .reply()
+                        .expect("reply");
+                    harness.client_conn.flush().expect("flush");
+                    if chunk.value.is_empty() {
+                        done = true;
+                        break;
+                    }
+                    received.extend_from_slice(&chunk.value);
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+
+    assert!(
+        received == payload,
+        "received payload mismatch (got {} bytes, expected {} bytes)",
+        received.len(),
+        payload.len(),
+    );
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.xwm.as_ref().unwrap().clipboard.outgoing.is_empty()
+    });
+    harness
+        .state
+        .outgoing_writer
+        .take()
+        .expect("writer thread spawned")
+        .join()
+        .expect("writer thread joined cleanly");
 }
