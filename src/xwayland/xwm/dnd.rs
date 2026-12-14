@@ -25,7 +25,8 @@ use x11rb::{
         xfixes::SelectionNotifyEvent,
         xproto::{
             Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
-            CreateWindowAux, EventMask, PropMode, Screen, StackMode, Window as X11Window, WindowClass,
+            CreateWindowAux, EventMask, MapState, PropMode, Screen, StackMode, Window as X11Window,
+            WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -39,7 +40,7 @@ use crate::{
         dnd::{DnDGrab, DndAction, DndFocus, DndGrabHandler, OfferData, Source, SourceMetadata},
         pointer::Focus,
     },
-    utils::{IsAlive, Logical, Point, Serial},
+    utils::{Client, IsAlive, Logical, Point, Serial},
     xwayland::{
         X11Surface, XwmHandler,
         xwm::{Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom, selection::XWmSelection},
@@ -127,6 +128,12 @@ impl XWmDnd {
         }
 
         self.selection.has_window(window)
+    }
+
+    pub fn active_offer_surface_window(&self, target: X11Window) -> Option<X11Window> {
+        let offer = self.active_offer.as_ref()?;
+        let state = offer.state.lock().unwrap();
+        (state.target == target).then_some(state.surface_window)
     }
 
     pub fn xfixes_selection_notify<D>(
@@ -320,10 +327,8 @@ impl XWmDnd {
                     let new_action = DndAction::from_x(data[4], atoms);
                     if offer_state.supported_actions.contains(&new_action) {
                         offer_state.preferred_action = new_action;
-                    } else if offer_state.supported_actions.contains(&DndAction::Copy) {
-                        offer_state.preferred_action = DndAction::Copy;
                     } else {
-                        offer_state.preferred_action = DndAction::None;
+                        offer_state.preferred_action = default_dnd_action(&offer_state.supported_actions);
                     }
 
                     offer.source.choose_action(offer_state.preferred_action);
@@ -335,27 +340,29 @@ impl XWmDnd {
                 // TODO: rectangle in data[2] and data[3] for optimizations
 
                 offer_state.pos_pending = false;
+                let dest = offer_state.proxy.unwrap_or(offer_state.target);
                 if let Some(pos) = offer_state
                     .pos_cached
                     .take()
                     .or(pos_update.then_some(offer_state.last_pos))
                 {
+                    offer_state.last_pos = pos;
                     let location = (window.last_configure().loc + pos.to_i32_round())
                         .to_client_precise_round::<_, i32>(client_scale.load(Ordering::Acquire));
 
                     let data = [
                         *self.selection.window,
                         0,
-                        ((location.x << 16) | location.y) as u32,
+                        pack_xdnd_position(location),
                         CURRENT_TIME,
                         offer_state.preferred_action.to_x(atoms),
                     ];
 
                     if let Err(err) = self.selection.conn.send_event(
                         false,
-                        window.window_id(),
+                        dest,
                         EventMask::NO_EVENT,
-                        ClientMessageEvent::new(32, window.window_id(), atoms.XdndPosition, data),
+                        ClientMessageEvent::new(32, offer_state.target, atoms.XdndPosition, data),
                     ) {
                         warn!("Failed to send DND_POSITION event: {:?}", err);
                     }
@@ -369,9 +376,9 @@ impl XWmDnd {
                     let data = [*self.selection.window, 0, CURRENT_TIME, 0, 0];
                     if let Err(err) = self.selection.conn.send_event(
                         false,
-                        window.window_id(),
+                        dest,
                         EventMask::NO_EVENT,
-                        ClientMessageEvent::new(32, window.window_id(), self.selection.atoms.XdndDrop, data),
+                        ClientMessageEvent::new(32, offer_state.target, self.selection.atoms.XdndDrop, data),
                     ) {
                         warn!("Failed to send DND_DROP event: {:?}", err);
                     }
@@ -869,6 +876,7 @@ impl Source for XwmDndSource {
 
 #[derive(Debug)]
 struct XwmOfferState {
+    surface_window: X11Window,
     target: X11Window,
     proxy: Option<X11Window>,
 
@@ -902,6 +910,147 @@ impl fmt::Debug for XwmActiveOffer {
 pub struct XwmOfferData<S: Source> {
     state: Arc<Mutex<XwmOfferState>>,
     source: Arc<S>,
+}
+
+pub(super) fn pack_xdnd_position(location: Point<i32, Client>) -> u32 {
+    let x = location.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16;
+    let y = location.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16;
+    ((x as u32) << 16) | (y as u32)
+}
+
+pub(super) fn prioritize_xdnd_atoms(
+    mime_atoms: impl IntoIterator<Item = (String, Atom)>,
+    utf8_string: Atom,
+) -> Vec<Atom> {
+    let mut uri_list = Vec::new();
+    let mut utf8 = Vec::new();
+    let mut rest = Vec::new();
+
+    for (mime, atom) in mime_atoms {
+        if mime == "text/uri-list" {
+            uri_list.push(atom);
+        } else if atom == utf8_string {
+            utf8.push(atom);
+        } else {
+            rest.push(atom);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(uri_list.len() + utf8.len() + rest.len());
+    for atom in uri_list.into_iter().chain(utf8).chain(rest) {
+        if !ordered.contains(&atom) {
+            ordered.push(atom);
+        }
+    }
+    ordered
+}
+
+pub(super) fn default_dnd_action(supported_actions: &[DndAction]) -> DndAction {
+    if supported_actions.contains(&DndAction::Copy) {
+        DndAction::Copy
+    } else {
+        supported_actions
+            .iter()
+            .copied()
+            .find(|action| *action != DndAction::None)
+            .unwrap_or(DndAction::None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct XdndTarget {
+    pub window: X11Window,
+    pub proxy: Option<X11Window>,
+    pub version: u32,
+}
+
+fn check_xdnd_aware(
+    window: X11Window,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Option<XdndTarget>, ConnectionError> {
+    let proxy = get_proxy_window(window, conn, atoms)?;
+    let proxy_or_window = proxy.unwrap_or(window);
+
+    let Some(prop) = conn
+        .get_property(false, proxy_or_window, atoms.XdndAware, AtomEnum::ANY, 0, 1)?
+        .reply_unchecked()?
+    else {
+        return Ok(None);
+    };
+    if prop.type_ != AtomEnum::ATOM.into() {
+        return Ok(None);
+    }
+    let Some(client_ver) = prop.value32().and_then(|mut val| val.next()) else {
+        return Ok(None);
+    };
+    if client_ver < MIN_DND_VERSION {
+        return Ok(None);
+    }
+
+    Ok(Some(XdndTarget {
+        window,
+        proxy,
+        version: client_ver.min(DND_VERSION),
+    }))
+}
+
+pub(super) fn find_xdnd_target(
+    top_window: X11Window,
+    location: Point<i32, Client>,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Option<XdndTarget>, ConnectionError> {
+    if let Some(target) = check_xdnd_aware(top_window, conn, atoms)? {
+        return Ok(Some(target));
+    }
+
+    const MAX_TREE_DEPTH: usize = 64;
+    let mut current = top_window;
+    let mut rel_x = location.x;
+    let mut rel_y = location.y;
+    let mut found = None;
+
+    for _ in 0..MAX_TREE_DEPTH {
+        let Some(tree) = conn.query_tree(current)?.reply_unchecked()? else {
+            break;
+        };
+
+        // QueryTree returns children bottom-to-top; check in reverse to hit-test the
+        // visually topmost viewable child under the pointer.
+        let mut next_child = None;
+        for child in tree.children.into_iter().rev() {
+            let Some(attrs) = conn.get_window_attributes(child)?.reply_unchecked()? else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let Some(geo) = conn.get_geometry(child)?.reply_unchecked()? else {
+                continue;
+            };
+            let cx = geo.x as i32;
+            let cy = geo.y as i32;
+            let cw = geo.width as i32;
+            let ch = geo.height as i32;
+            if rel_x >= cx && rel_x < cx + cw && rel_y >= cy && rel_y < cy + ch {
+                next_child = Some((child, rel_x - cx, rel_y - cy));
+                break;
+            }
+        }
+
+        let Some((child, child_x, child_y)) = next_child else {
+            break;
+        };
+        if let Some(target) = check_xdnd_aware(child, conn, atoms)? {
+            found = Some(target);
+        }
+        current = child;
+        rel_x = child_x;
+        rel_y = child_y;
+    }
+
+    Ok(found)
 }
 
 fn get_proxy_window(
@@ -965,6 +1114,13 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
 
             None
         } else {
+            let local_client_pos = location
+                .to_i32_round::<i32>()
+                .to_client_precise_round::<_, i32>(xwm.client_scale.load(Ordering::Acquire));
+            let target =
+                find_xdnd_target(self.window_id(), local_client_pos, &xwm.conn, &self.atoms).ok()??;
+            let proxy_or_window = target.proxy.unwrap_or(target.window);
+
             trace!("Wayland dnd grab entered Xwayland surface, taking over XDND_SELECTION");
             if xwm.dnd.selection.owner != *xwm.dnd.selection.window {
                 xwm.conn
@@ -973,36 +1129,23 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                     .ok()?;
             }
 
-            let proxy = get_proxy_window(self.window_id(), &xwm.conn, &self.atoms).ok()?;
-            let proxy_or_window = proxy.unwrap_or(self.window_id());
-
-            let prop = xwm
-                .conn
-                .get_property(false, proxy_or_window, self.atoms.XdndAware, AtomEnum::ANY, 0, 1)
-                .ok()?
-                .reply()
-                .ok()?;
-            if prop.type_ != AtomEnum::ATOM.into() {
-                return None;
-            }
-            let client_ver = prop.value32()?.next()?;
-            if client_ver < MIN_DND_VERSION {
-                return None;
-            }
-            let version = client_ver.min(DND_VERSION);
-
             let metadata = source.metadata()?;
-            let mime_types = metadata
+            let mime_atoms = metadata
                 .mime_types
                 .iter()
-                .filter_map(|mime| atom_from_mime(mime, &xwm.conn, &xwm.atoms).transpose())
+                .filter_map(|mime| {
+                    atom_from_mime(mime, &xwm.conn, &xwm.atoms)
+                        .transpose()
+                        .map(|res| res.map(|atom| (mime.clone(), atom)))
+                })
                 .collect::<Result<Vec<_>, _>>()
                 .inspect_err(|err| warn!("Failed to convert mime types: {:?}", err))
                 .ok()?;
+            let mime_types = prioritize_xdnd_atoms(mime_atoms, xwm.atoms.UTF8_STRING);
 
             let mut enter_data = [
                 *xwm.dnd.selection.window,
-                version << 24,
+                target.version << 24,
                 AtomEnum::NONE.into(),
                 AtomEnum::NONE.into(),
                 AtomEnum::NONE.into(),
@@ -1037,21 +1180,18 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                     false,
                     proxy_or_window,
                     EventMask::NO_EVENT,
-                    ClientMessageEvent::new(32, self.window_id(), self.atoms.XdndEnter, enter_data),
+                    ClientMessageEvent::new(32, target.window, self.atoms.XdndEnter, enter_data),
                 )
                 .inspect_err(|err| warn!("Failed to send DND_ENTER event: {:?}", err))
                 .ok()?;
 
             let mut offer = XwmOfferData {
                 state: Arc::new(Mutex::new(XwmOfferState {
-                    target: self.window_id(),
-                    proxy,
+                    surface_window: self.window_id(),
+                    target: target.window,
+                    proxy: target.proxy,
 
-                    preferred_action: if metadata.dnd_actions.contains(&DndAction::Copy) {
-                        DndAction::Copy
-                    } else {
-                        DndAction::None
-                    },
+                    preferred_action: default_dnd_action(&metadata.dnd_actions),
                     supported_actions: metadata.dnd_actions,
 
                     last_pos: location,
@@ -1094,6 +1234,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                 return;
             }
             state.pos_pending = true;
+            state.last_pos = location;
             state.preferred_action
         };
 
@@ -1105,16 +1246,16 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
         let data = [
             *xwm.dnd.selection.window,
             0,
-            ((location.x << 16) | location.y) as u32,
+            pack_xdnd_position(location),
             CURRENT_TIME,
             preferred.to_x(&xwm.atoms),
         ];
 
         if let Err(err) = xwm.conn.send_event(
             false,
-            state.proxy.unwrap_or(self.window_id()),
+            state.proxy.unwrap_or(state.target),
             EventMask::NO_EVENT,
-            ClientMessageEvent::new(32, self.window_id(), self.atoms.XdndPosition, data),
+            ClientMessageEvent::new(32, state.target, self.atoms.XdndPosition, data),
         ) {
             warn!("Failed to send DND_POSITION event: {:?}", err);
         }
@@ -1159,9 +1300,9 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
 
             if let Err(err) = xwm.conn.send_event(
                 false,
-                state.proxy.unwrap_or(self.window_id()),
+                state.proxy.unwrap_or(state.target),
                 EventMask::NO_EVENT,
-                ClientMessageEvent::new(32, self.window_id(), self.atoms.XdndLeave, data),
+                ClientMessageEvent::new(32, state.target, self.atoms.XdndLeave, data),
             ) {
                 warn!("Failed to send DND_LEAVE event: {:?}", err);
             }
@@ -1196,9 +1337,9 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
         trace!("Sending XdndDrop: {:?}", data);
         if let Err(err) = xwm.conn.send_event(
             false,
-            state.proxy.unwrap_or(self.window_id()),
+            state.proxy.unwrap_or(state.target),
             EventMask::NO_EVENT,
-            ClientMessageEvent::new(32, self.window_id(), self.atoms.XdndDrop, data),
+            ClientMessageEvent::new(32, state.target, self.atoms.XdndDrop, data),
         ) {
             warn!("Failed to send DND_DROP event: {:?}", err);
         }

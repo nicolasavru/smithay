@@ -1,11 +1,17 @@
 use std::{
+    any::Any,
     io::Read as _,
     os::fd::OwnedFd,
     process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
 use calloop::EventLoop;
+use smallvec::smallvec;
 use wayland_server::{Client, Display, DisplayHandle, backend::ClientData};
 use x11rb::{
     protocol::{
@@ -20,7 +26,12 @@ use x11rb::{
 
 use super::*;
 use crate::{
-    input::{Seat, SeatHandler, SeatState, dnd::DndGrabHandler, pointer::CursorImageStatus},
+    input::{
+        Seat, SeatHandler, SeatState,
+        dnd::{DndAction, DndFocus, DndGrabHandler, OfferData, Source, SourceMetadata},
+        pointer::CursorImageStatus,
+    },
+    utils::{IsAlive, Serial},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -44,8 +55,10 @@ struct TestState {
     shm_state: ShmState,
     xwayland_shell_state: XWaylandShellState,
     seat_state: SeatState<Self>,
+    seat: Seat<Self>,
     xwm: Option<X11Wm>,
     new_windows: Vec<X11Surface>,
+    mapped_windows: Vec<X11Window>,
     fullscreen_requests: Vec<X11Window>,
     maximize_requests: Vec<X11Window>,
     unmaximize_requests: Vec<X11Window>,
@@ -62,14 +75,16 @@ impl TestState {
         let shm_state = ShmState::new::<Self>(dh, vec![]);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(dh);
         let mut seat_state = SeatState::new();
-        let _seat = seat_state.new_wl_seat(dh, "test-seat");
+        let seat = seat_state.new_wl_seat(dh, "test-seat");
         Self {
             compositor_state,
             shm_state,
             xwayland_shell_state,
             seat_state,
+            seat,
             xwm: None,
             new_windows: Vec::new(),
+            mapped_windows: Vec::new(),
             fullscreen_requests: Vec::new(),
             maximize_requests: Vec::new(),
             unmaximize_requests: Vec::new(),
@@ -147,6 +162,10 @@ impl XwmHandler for TestState {
         let _ = window.set_mapped(true);
     }
 
+    fn map_window_notify(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.mapped_windows.push(window.window_id());
+    }
+
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
     fn unmapped_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
     fn destroyed_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
@@ -215,12 +234,16 @@ impl XwmHandler for TestState {
 
 crate::delegate_dispatch2!(TestState);
 
+static XWAYLAND_TEST_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_TEST_DISPLAY: AtomicU32 = AtomicU32::new(150);
+
 struct TestXwmHarness {
     event_loop: EventLoop<'static, TestState>,
     display: Display<TestState>,
     state: TestState,
     client_conn: RustConnection,
     screen_num: usize,
+    _lock: MutexGuard<'static, ()>,
 }
 
 impl TestXwmHarness {
@@ -235,22 +258,34 @@ impl TestXwmHarness {
             return None;
         }
 
+        let lock = XWAYLAND_TEST_LOCK.lock().expect("lock xwayland test mutex");
         let mut event_loop = EventLoop::<TestState>::try_new().expect("create event loop");
         let mut display = Display::<TestState>::new().expect("create wayland display");
         let dh = display.handle();
         let mut state = TestState::new(&dh);
 
-        let (xwayland, xw_client) = XWayland::spawn(
-            &dh,
-            None,
-            std::iter::empty::<(String, String)>(),
-            std::iter::empty::<String>(),
-            false,
-            Stdio::null(),
-            Stdio::null(),
-            |_| (),
-        )
-        .expect("spawn Xwayland");
+        let mut spawned = None;
+        for _ in 0..100 {
+            let candidate = NEXT_TEST_DISPLAY.fetch_add(1, AtomicOrdering::Relaxed);
+            match XWayland::spawn(
+                &dh,
+                Some(candidate),
+                std::iter::empty::<(String, String)>(),
+                std::iter::empty::<String>(),
+                false,
+                Stdio::null(),
+                Stdio::null(),
+                |_| (),
+            ) {
+                Ok(res) => {
+                    spawned = Some(res);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(err) => panic!("spawn Xwayland: {err}"),
+            }
+        }
+        let (xwayland, xw_client) = spawned.expect("find free Xwayland display");
 
         let display_number = std::rc::Rc::new(std::cell::Cell::new(None::<u32>));
         let display_number_cb = display_number.clone();
@@ -292,6 +327,7 @@ impl TestXwmHarness {
             state,
             client_conn,
             screen_num,
+            _lock: lock,
         })
     }
 
@@ -1107,11 +1143,7 @@ fn net_active_window_uses_root_when_unfocused() {
     let win = harness.create_test_window(root, false);
     harness.client_conn.map_window(win).expect("map window");
     harness.client_conn.flush().expect("flush");
-    harness.dispatch_until(Duration::from_secs(2), |s| {
-        s.new_windows
-            .iter()
-            .any(|w| w.window_id() == win && w.mapped_window_id().is_some())
-    });
+    harness.dispatch_until(Duration::from_secs(2), |s| s.mapped_windows.contains(&win));
 
     // Focus the mapped window and verify _NET_ACTIVE_WINDOW updates to `win`.
     harness
@@ -1345,4 +1377,311 @@ fn net_wm_state_single_axis_maximize_and_multi_atom() {
     harness.dispatch_until(Duration::from_secs(2), |s| s.above_requests.len() == 1);
     harness.pump(Duration::from_millis(40));
     assert_eq!(harness.state.above_requests.len(), 1);
+}
+
+#[test]
+fn xdnd_position_packing_handles_negative_coordinates() {
+    for (x, y, expected_x, expected_y) in [
+        (0, 0, 0i16, 0i16),
+        (1920, -1, 1920, -1),
+        (-10, -5, -10, -5),
+        (32767, -32768, 32767, -32768),
+        (40000, -40000, i16::MAX, i16::MIN),
+    ] {
+        let packed = dnd::pack_xdnd_position(Point::<i32, crate::utils::Client>::from((x, y)));
+        assert_eq!((packed >> 16) as i16, expected_x, "x mismatch for ({x}, {y})");
+        assert_eq!((packed & 0xFFFF) as i16, expected_y, "y mismatch for ({x}, {y})");
+    }
+}
+
+#[test]
+fn xdnd_prioritize_atoms_puts_uri_list_and_utf8_first() {
+    let utf8: u32 = 100;
+    let uri_list: u32 = 200;
+    let ordered = dnd::prioritize_xdnd_atoms(
+        [
+            ("application/x-first".to_string(), 10),
+            ("application/x-second".to_string(), 20),
+            ("application/x-third".to_string(), 30),
+            ("text/plain;charset=utf-8".to_string(), utf8),
+            ("UTF8_STRING".to_string(), utf8),
+            ("text/uri-list".to_string(), uri_list),
+        ],
+        utf8,
+    );
+    assert_eq!(ordered, vec![uri_list, utf8, 10, 20, 30]);
+}
+
+#[test]
+fn xdnd_default_action_falls_back_when_copy_absent() {
+    assert_eq!(dnd::default_dnd_action(&[DndAction::Move]), DndAction::Move);
+    assert_eq!(
+        dnd::default_dnd_action(&[DndAction::Move, DndAction::Copy]),
+        DndAction::Copy
+    );
+    assert_eq!(
+        dnd::default_dnd_action(&[DndAction::None, DndAction::Ask]),
+        DndAction::Ask
+    );
+    assert_eq!(dnd::default_dnd_action(&[]), DndAction::None);
+}
+
+#[derive(Debug)]
+struct TestDndSource {
+    metadata: SourceMetadata,
+    chosen_actions: Mutex<Vec<DndAction>>,
+    dropped: Mutex<bool>,
+}
+
+impl IsAlive for TestDndSource {
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+impl Source for TestDndSource {
+    fn metadata(&self) -> Option<SourceMetadata> {
+        Some(self.metadata.clone())
+    }
+
+    fn choose_action(&self, action: DndAction) {
+        self.chosen_actions.lock().unwrap().push(action);
+    }
+
+    fn send(&self, _mime_type: &str, _fd: OwnedFd) {}
+
+    fn drop_performed(&self) {
+        *self.dropped.lock().unwrap() = true;
+    }
+
+    fn cancel(&self) {}
+    fn finished(&self) {}
+
+    fn is_client_local(&self, _target: &dyn Any) -> bool {
+        false
+    }
+}
+
+#[test]
+fn xdnd_child_aware_walk_move_only_and_negative_y_drop() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+    let uri_list_atom = harness
+        .client_conn
+        .intern_atom(false, b"text/uri-list")
+        .expect("intern text/uri-list")
+        .reply()
+        .expect("reply")
+        .atom;
+
+    // Top-level window intentionally lacks XdndAware.
+    let top = harness.create_test_window(root, false);
+    harness.client_conn.map_window(top).expect("map top");
+
+    // Nested viewable container -> child_aware with XdndAware = 5.
+    let container = harness.client_conn.generate_id().expect("id");
+    harness
+        .client_conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            container,
+            top,
+            10,
+            10,
+            80,
+            80,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .expect("create container");
+    harness.client_conn.map_window(container).expect("map container");
+
+    let child_aware = harness.client_conn.generate_id().expect("id");
+    harness
+        .client_conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            child_aware,
+            container,
+            10,
+            10,
+            40,
+            40,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .expect("create child_aware");
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            child_aware,
+            atoms.XdndAware,
+            AtomEnum::ATOM,
+            &[5],
+        )
+        .expect("set XdndAware on child");
+    harness
+        .client_conn
+        .map_window(child_aware)
+        .expect("map child_aware");
+
+    // An unmapped sibling stacked above must be ignored by QueryTree hit-testing.
+    let unmapped_sibling = harness.client_conn.generate_id().expect("id");
+    harness
+        .client_conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            unmapped_sibling,
+            top,
+            0,
+            0,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .expect("create unmapped_sibling");
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            unmapped_sibling,
+            atoms.XdndAware,
+            AtomEnum::ATOM,
+            &[5],
+        )
+        .expect("set XdndAware on unmapped sibling");
+    harness.client_conn.flush().expect("flush");
+
+    harness.dispatch_until(Duration::from_secs(2), |s| s.mapped_windows.contains(&top));
+
+    let surface = harness
+        .state
+        .new_windows
+        .iter()
+        .find(|w| w.window_id() == top)
+        .unwrap()
+        .clone();
+    // Place window at y = -50 so pointer root y is negative (-20).
+    surface
+        .configure(Rectangle::new((1920, -50).into(), (100, 100).into()))
+        .expect("configure surface");
+
+    let source = Arc::new(TestDndSource {
+        metadata: SourceMetadata {
+            mime_types: vec![
+                "application/x-a".into(),
+                "application/x-b".into(),
+                "application/x-c".into(),
+                "text/plain;charset=utf-8".into(),
+                "text/uri-list".into(),
+            ],
+            dnd_actions: smallvec![DndAction::Move],
+        },
+        chosen_actions: Mutex::new(Vec::new()),
+        dropped: Mutex::new(false),
+    });
+
+    let dh = harness.display.handle();
+    let seat = harness.state.seat.clone();
+    let mut offer = DndFocus::enter(
+        &surface,
+        &mut harness.state,
+        &dh,
+        source.clone(),
+        &seat,
+        (30.0, 30.0).into(),
+        &Serial::from(1),
+    )
+    .expect("enter should locate nested XdndAware child");
+
+    // Collect XdndEnter and XdndPosition sent to child_aware.
+    let mut enter_msg = None;
+    let mut pos_msg = None;
+    let dl = Instant::now() + Duration::from_secs(2);
+    while enter_msg.is_none() || pos_msg.is_none() {
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for XdndEnter/XdndPosition"
+        );
+        harness.pump(Duration::from_millis(10));
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::ClientMessage(msg) = ev {
+                if msg.type_ == atoms.XdndEnter {
+                    enter_msg = Some(msg);
+                } else if msg.type_ == atoms.XdndPosition {
+                    pos_msg = Some(msg);
+                }
+            }
+        }
+    }
+
+    let enter_msg = enter_msg.unwrap();
+    assert_eq!(enter_msg.window, child_aware);
+    let enter_data = enter_msg.data.as_data32();
+    assert_eq!(
+        enter_data[1] & 1,
+        1,
+        "XdndTypeList flag should be set for >3 types"
+    );
+    assert_eq!(
+        enter_data[2], uri_list_atom,
+        "text/uri-list should be prioritized first"
+    );
+    assert_eq!(
+        enter_data[3], atoms.UTF8_STRING,
+        "UTF8_STRING should be prioritized second"
+    );
+
+    let pos_msg = pos_msg.unwrap();
+    assert_eq!(pos_msg.window, child_aware);
+    let pos_data = pos_msg.data.as_data32();
+    assert_eq!((pos_data[2] >> 16) as i16, 1950);
+    assert_eq!((pos_data[2] & 0xFFFF) as i16, -20);
+    assert_eq!(pos_data[4], atoms.XdndActionMove);
+
+    // Reply with XdndStatus referencing child_aware and accepting Move.
+    let status_msg = ClientMessageEvent::new(
+        32,
+        enter_data[0],
+        atoms.XdndStatus,
+        [child_aware, 1, 0, 0, atoms.XdndActionMove],
+    );
+    harness
+        .client_conn
+        .send_event(false, enter_data[0], EventMask::NO_EVENT, status_msg)
+        .expect("send XdndStatus");
+    harness.client_conn.flush().expect("flush");
+
+    harness.dispatch_until(Duration::from_secs(2), |_| offer.validated());
+    assert_eq!(*source.chosen_actions.lock().unwrap(), vec![DndAction::Move]);
+
+    // Drop and verify XdndDrop reaches child_aware.
+    DndFocus::drop(&surface, &mut harness.state, Some(&mut offer), &seat);
+    let dl = Instant::now() + Duration::from_secs(2);
+    let mut got_drop = false;
+    while !got_drop {
+        assert!(Instant::now() < dl, "timed out waiting for XdndDrop");
+        harness.pump(Duration::from_millis(10));
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::ClientMessage(msg) = ev {
+                if msg.type_ == atoms.XdndDrop {
+                    assert_eq!(msg.window, child_aware);
+                    got_drop = true;
+                }
+            }
+        }
+    }
+    assert!(*source.dropped.lock().unwrap());
 }

@@ -2864,8 +2864,12 @@ where
                 }
                 // Dnd events incoming
                 x if x == xwm.atoms.XdndStatus => {
-                    let window_id = msg.data.as_data32()[0];
-                    if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == window_id) {
+                    let target_id = msg.data.as_data32()[0];
+                    let surface_window = xwm
+                        .dnd
+                        .active_offer_surface_window(target_id)
+                        .unwrap_or(target_id);
+                    if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == surface_window) {
                         xwm.dnd
                             .handle_status(surface, msg.data, &xwm.atoms, xwm.client_scale.clone());
                     }
