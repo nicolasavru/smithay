@@ -145,11 +145,16 @@ use crate::{
         xwayland_shell::{self, XWaylandShellHandler},
     },
 };
-use calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic, ping};
+use calloop::{
+    Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+    generic::Generic,
+    ping,
+    timer::{TimeoutAction, Timer},
+};
 use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     ops::Deref,
@@ -157,10 +162,12 @@ use std::{
         io::{AsFd, OwnedFd},
         net::UnixStream,
     },
+    rc::Rc,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 use tracing::{debug, debug_span, info, trace, warn};
 use wayland_server::{DisplayHandle, Resource};
@@ -288,6 +295,8 @@ mod atoms {
             TIMESTAMP,
             INCR,
             DELETE,
+            MULTIPLE,
+            SAVE_TARGETS,
             _XSETTINGS_S0,
 
             // dnd
@@ -1011,8 +1020,21 @@ impl X11Wm {
         }
         conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
 
-        let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
-        let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
+        let (selection_timeout_ping, selection_timeout_source) = ping::make_ping()?;
+        let clipboard = XWmSelection::new(
+            &conn,
+            &screen,
+            &atoms,
+            atoms.CLIPBOARD,
+            Some(selection_timeout_ping.clone()),
+        )?;
+        let primary = XWmSelection::new(
+            &conn,
+            &screen,
+            &atoms,
+            atoms.PRIMARY,
+            Some(selection_timeout_ping),
+        )?;
         let dnd = XWmDnd::new(&conn, &screen, &atoms)?;
         let wm_window = OwnedX11Window::new(win, &conn);
 
@@ -1020,6 +1042,58 @@ impl X11Wm {
         {
             let release = focus_release.clone();
             handle.insert_source(focus_release_source, move |_, _, _| release.dispatch())?;
+        }
+        {
+            let timeout_handle = handle.downgrade();
+            let timer_state = Rc::new(Cell::new(None::<(RegistrationToken, Instant)>));
+            handle.insert_source(selection_timeout_source, move |_, _, data| {
+                let Some(loop_handle) = timeout_handle.upgrade() else {
+                    return;
+                };
+                let xwm = data.xwm_state(id);
+                let now = Instant::now();
+                xwm.expire_stalled_incoming_transfers(&loop_handle, now);
+                let earliest = xwm.earliest_incoming_deadline();
+
+                match (timer_state.get(), earliest) {
+                    (Some((_, existing)), Some(new_dl)) if new_dl >= existing => {}
+                    (old, Some(new_dl)) => {
+                        if let Some((tok, _)) = old {
+                            loop_handle.remove(tok);
+                        }
+                        let timer_state_inner = timer_state.clone();
+                        let timer_handle = loop_handle.downgrade();
+                        match loop_handle.insert_source(Timer::from_deadline(new_dl), move |_, _, data| {
+                            let Some(loop_handle) = timer_handle.upgrade() else {
+                                timer_state_inner.set(None);
+                                return TimeoutAction::Drop;
+                            };
+                            let xwm = data.xwm_state(id);
+                            xwm.expire_stalled_incoming_transfers(&loop_handle, Instant::now());
+                            if let Some(next_dl) = xwm.earliest_incoming_deadline() {
+                                if let Some((tok, _)) = timer_state_inner.get() {
+                                    timer_state_inner.set(Some((tok, next_dl)));
+                                }
+                                TimeoutAction::ToInstant(next_dl)
+                            } else {
+                                timer_state_inner.set(None);
+                                TimeoutAction::Drop
+                            }
+                        }) {
+                            Ok(tok) => timer_state.set(Some((tok, new_dl))),
+                            Err(err) => {
+                                warn!(err = ?err.error, "Failed to insert selection timeout timer");
+                                timer_state.set(None);
+                            }
+                        }
+                    }
+                    (Some((tok, _)), None) => {
+                        loop_handle.remove(tok);
+                        timer_state.set(None);
+                    }
+                    (None, None) => {}
+                }
+            })?;
         }
 
         drop(_guard);
@@ -1304,10 +1378,12 @@ impl X11Wm {
             selection.mime_types = mime_types;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
+            self.conn.flush()?;
         } else if selection.owner == *selection.window {
             selection.mime_types = Vec::new();
             self.conn
                 .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
+            self.conn.flush()?;
         }
 
         Ok(())
@@ -1340,34 +1416,23 @@ impl X11Wm {
             warn!(?err, "Failed to restrict wl file descriptor");
         }
 
-        let incoming_window = self.conn.generate_id()?;
-        self.conn.create_window(
-            self.screen.root_depth,
-            incoming_window,
-            self.screen.root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            self.screen.root_visual,
-            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        )?;
-        self.conn.convert_selection(
-            incoming_window,
-            selection.atom,
-            atom,
-            self.atoms._WL_SELECTION,
-            x11rb::CURRENT_TIME,
-        )?;
-        self.conn.flush()?;
-
-        selection.pending_transfers.lock().unwrap().insert(
-            incoming_window,
-            (OwnedX11Window::new(incoming_window, &self.conn), fd),
-        );
+        selection.enqueue_incoming(atom, fd)?;
         Ok(())
+    }
+
+    fn earliest_incoming_deadline(&self) -> Option<Instant> {
+        match (
+            self.clipboard.incoming_deadline(),
+            self.primary.incoming_deadline(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn expire_stalled_incoming_transfers<D>(&mut self, loop_handle: &LoopHandle<'_, D>, now: Instant) {
+        self.clipboard.expire_stalled_incoming(loop_handle, now);
+        self.primary.expire_stalled_incoming(loop_handle, now);
     }
 
     /// Updates XSETTINGS with the newly provided name/value-pairs.
@@ -1956,17 +2021,20 @@ where
                 _ => return Ok(()),
             };
 
+            let prev_owner = selection.owner;
             selection.owner = n.owner;
             if selection.owner == *selection.window {
                 selection.timestamp = n.timestamp;
                 return Ok(());
             }
 
-            if n.owner == x11rb::NONE && selection.owner != *selection.window {
-                // A real X clients selection went away, not our proxy
-                let selection = selection.type_().unwrap();
-                drop(_guard);
-                state.cleared_selection(xwm_id, selection);
+            if n.owner == x11rb::NONE {
+                if should_emit_cleared_selection(prev_owner, n.owner, *selection.window) {
+                    // A real X clients selection went away, not our proxy
+                    let selection = selection.type_().unwrap();
+                    drop(_guard);
+                    state.cleared_selection(xwm_id, selection);
+                }
                 return Ok(());
             }
 
@@ -2003,9 +2071,12 @@ where
                         if prop.type_ == AtomEnum::ATOM.into() {
                             if let Some(values) = prop.value32() {
                                 let mime_types = values
-                                    .filter_map(|val| match val {
-                                        val if val == xwm.atoms.TARGETS || val == xwm.atoms.TIMESTAMP => None,
-                                        val => mime_from_atom(val, &conn, &xwm.atoms).transpose(),
+                                    .filter_map(|val| {
+                                        if is_selection_meta_atom(val, &xwm.atoms) {
+                                            None
+                                        } else {
+                                            mime_from_atom(val, &conn, &xwm.atoms).transpose()
+                                        }
                                     })
                                     .collect::<Result<Vec<String>, _>>()?;
 
@@ -2017,11 +2088,13 @@ where
                         }
                     }
                 }
-                x if x == AtomEnum::NONE.into() => {
+                x if x == AtomEnum::NONE.into() || n.property == AtomEnum::NONE.into() => {
                     // transfer failed
+                    selection.pending_transfers.lock().unwrap().remove(&n.requestor);
                     if let Some(transfer) = selection.incoming.remove(&n.requestor) {
                         transfer.destroy(loop_handle);
                     }
+                    selection.finish_incoming(n.requestor);
                 }
                 _ => {
                     let transfer = if let Some(transfer) = selection.incoming.get_mut(&n.requestor) {
@@ -2058,9 +2131,11 @@ where
                                     if let Some(transfer) = selection.incoming.get_mut(&incoming_window) {
                                         match write_selection_callback(fd.as_fd(), conn, atoms, transfer) {
                                             Ok(IncomingAction::WaitForWritable) => {
+                                                selection.touch_incoming_activity(incoming_window);
                                                 return Ok(PostAction::Continue);
                                             }
                                             Ok(IncomingAction::WaitForProperty) if !transfer.incr_done => {
+                                                selection.touch_incoming_activity(incoming_window);
                                                 return Ok(PostAction::Disable);
                                             }
                                             Ok(_) | Err(_) => {
@@ -2069,6 +2144,7 @@ where
                                                     .remove(&incoming_window)
                                                     .unwrap()
                                                     .destroy(&loop_handle_clone);
+                                                selection.finish_incoming(incoming_window);
                                             }
                                         };
                                     }
@@ -2103,13 +2179,21 @@ where
                         let type_ = prop.type_;
                         if type_ == xwm.atoms.INCR {
                             transfer.incr = true;
+                            selection.touch_incoming_activity(n.requestor);
                             return Ok(());
                         } else if transfer.token.is_some() {
                             transfer.read_selection_prop(prop);
                             let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
+                            selection.touch_incoming_activity(n.requestor);
                         } else {
                             selection.incoming.remove(&n.requestor);
+                            selection.finish_incoming(n.requestor);
                         }
+                    } else {
+                        if let Some(transfer) = selection.incoming.remove(&n.requestor) {
+                            transfer.destroy(loop_handle);
+                        }
+                        selection.finish_incoming(n.requestor);
                     }
                 }
             }
@@ -2340,7 +2424,7 @@ where
                     if transfer.incr {
                         if let Some(prop) = conn
                             .get_property(
-                                true,
+                                false,
                                 *transfer.window,
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
@@ -2351,19 +2435,27 @@ where
                         {
                             if prop.value_len == 0 {
                                 debug!(?transfer, "Incr Transfer complete!");
+                                conn.delete_property(*transfer.window, xwm.atoms._WL_SELECTION)?;
                                 if transfer.source_data.is_empty() {
                                     selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
+                                    selection.finish_incoming(n.window);
                                 } else {
                                     transfer.incr_done = true;
+                                    selection.touch_incoming_activity(n.window);
                                 }
                             } else {
                                 transfer.read_selection_prop(prop);
                                 if let Some(token) = transfer.token.as_ref() {
                                     let _ = loop_handle.enable(token);
+                                    selection.touch_incoming_activity(n.window);
                                 } else {
                                     selection.incoming.remove(&n.window);
+                                    selection.finish_incoming(n.window);
                                 }
                             }
+                        } else {
+                            selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
+                            selection.finish_incoming(n.window);
                         }
                     }
                 }

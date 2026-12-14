@@ -1,4 +1,5 @@
 use std::{
+    io::Read as _,
     os::fd::OwnedFd,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -7,7 +8,13 @@ use std::{
 use calloop::EventLoop;
 use wayland_server::{Client, Display, DisplayHandle, backend::ClientData};
 use x11rb::{
-    protocol::xproto::{ClientMessageData, ClientMessageEvent, CreateWindowAux, EventMask, WindowClass},
+    protocol::{
+        Event as X11Event,
+        xproto::{
+            AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent, CreateWindowAux,
+            EventMask, PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, WindowClass,
+        },
+    },
     rust_connection::RustConnection,
 };
 
@@ -40,6 +47,8 @@ struct TestState {
     xwm: Option<X11Wm>,
     new_windows: Vec<X11Surface>,
     fullscreen_requests: Vec<X11Window>,
+    new_selections: Vec<(SelectionTarget, Vec<String>)>,
+    cleared_selections: Vec<SelectionTarget>,
     disconnected: bool,
 }
 
@@ -58,6 +67,8 @@ impl TestState {
             xwm: None,
             new_windows: Vec::new(),
             fullscreen_requests: Vec::new(),
+            new_selections: Vec::new(),
+            cleared_selections: Vec::new(),
             disconnected: false,
         }
     }
@@ -161,6 +172,14 @@ impl XwmHandler for TestState {
     }
 
     fn send_selection(&mut self, _xwm: XwmId, _selection: SelectionTarget, _mime_type: String, _fd: OwnedFd) {
+    }
+
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        self.new_selections.push((selection, mime_types));
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        self.cleared_selections.push(selection);
     }
 
     fn disconnected(&mut self, _xwm: XwmId) {
@@ -408,4 +427,633 @@ fn malformed_client_messages_do_not_panic_or_dispatch() {
     harness.dispatch_until(Duration::from_secs(2), |s| {
         s.fullscreen_requests.as_slice() == [win]
     });
+}
+
+#[test]
+fn selection_cleared_predicate() {
+    let proxy: X11Window = 100;
+    let client: X11Window = 200;
+    assert!(!should_emit_cleared_selection(proxy, x11rb::NONE, proxy));
+    assert!(should_emit_cleared_selection(client, x11rb::NONE, proxy));
+    assert!(!should_emit_cleared_selection(proxy, client, proxy));
+    assert!(!should_emit_cleared_selection(client, client, proxy));
+}
+
+#[test]
+fn selection_self_clear_does_not_emit_cleared_selection() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+
+    // Claim clipboard via X11Wm proxy, then clear it ourselves.
+    let proxy_win = *harness.state.xwm.as_ref().unwrap().clipboard.window;
+    harness
+        .state
+        .xwm
+        .as_mut()
+        .unwrap()
+        .new_selection(SelectionTarget::Clipboard, Some(vec!["text/plain".into()]))
+        .expect("claim clipboard");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.xwm.as_ref().unwrap().clipboard.owner == proxy_win
+    });
+
+    harness
+        .state
+        .xwm
+        .as_mut()
+        .unwrap()
+        .new_selection(SelectionTarget::Clipboard, None)
+        .expect("clear own clipboard");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.xwm.as_ref().unwrap().clipboard.owner == x11rb::NONE
+    });
+    harness.pump(Duration::from_millis(50));
+    assert!(
+        harness.state.cleared_selections.is_empty(),
+        "clearing our own selection proxy must not fire cleared_selection"
+    );
+
+    // Now have an external X11 client claim and then clear CLIPBOARD.
+    let client_win = harness.create_test_window(root, false);
+    harness
+        .client_conn
+        .set_selection_owner(client_win, atoms.CLIPBOARD, x11rb::CURRENT_TIME)
+        .expect("client claim clipboard");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.xwm.as_ref().unwrap().clipboard.owner == client_win
+    });
+
+    harness
+        .client_conn
+        .set_selection_owner(x11rb::NONE, atoms.CLIPBOARD, x11rb::CURRENT_TIME)
+        .expect("client clear clipboard");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.cleared_selections.as_slice() == [SelectionTarget::Clipboard]
+    });
+}
+
+#[test]
+fn selection_targets_filters_multiple_and_save_targets() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+    let owner_win = harness.create_test_window(root, false);
+
+    harness
+        .client_conn
+        .set_selection_owner(owner_win, atoms.CLIPBOARD, x11rb::CURRENT_TIME)
+        .expect("set selection owner");
+    harness.client_conn.flush().expect("flush");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut answered = false;
+    while !answered {
+        assert!(Instant::now() < deadline, "timed out waiting for TARGETS request");
+        harness.pump(Duration::from_millis(10));
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll X11") {
+            if let X11Event::SelectionRequest(req) = ev {
+                if req.target == atoms.TARGETS {
+                    let offered = [
+                        atoms.TARGETS,
+                        atoms.TIMESTAMP,
+                        atoms.MULTIPLE,
+                        atoms.SAVE_TARGETS,
+                        atoms.UTF8_STRING,
+                        atoms.TEXT,
+                    ];
+                    harness
+                        .client_conn
+                        .change_property32(
+                            PropMode::REPLACE,
+                            req.requestor,
+                            req.property,
+                            AtomEnum::ATOM,
+                            &offered,
+                        )
+                        .expect("set TARGETS property");
+                    harness
+                        .client_conn
+                        .send_event(
+                            false,
+                            req.requestor,
+                            EventMask::NO_EVENT,
+                            SelectionNotifyEvent {
+                                response_type: SELECTION_NOTIFY_EVENT,
+                                sequence: 0,
+                                time: req.time,
+                                requestor: req.requestor,
+                                selection: req.selection,
+                                target: req.target,
+                                property: req.property,
+                            },
+                        )
+                        .expect("send SelectionNotify");
+                    harness.client_conn.flush().expect("flush");
+                    answered = true;
+                }
+            }
+        }
+    }
+
+    harness.dispatch_until(Duration::from_secs(2), |s| !s.new_selections.is_empty());
+    assert_eq!(
+        harness.state.new_selections,
+        vec![(
+            SelectionTarget::Clipboard,
+            vec!["text/plain;charset=utf-8".to_string(), "text/plain".to_string()]
+        )]
+    );
+}
+
+#[test]
+fn send_selection_serializes_concurrent_incr_transfers() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+    let owner_win = harness.create_test_window(root, false);
+    let html_atom = harness
+        .client_conn
+        .intern_atom(false, b"text/html")
+        .expect("intern text/html")
+        .reply()
+        .expect("reply")
+        .atom;
+
+    harness
+        .client_conn
+        .set_selection_owner(owner_win, atoms.CLIPBOARD, x11rb::CURRENT_TIME)
+        .expect("set selection owner");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.xwm.as_ref().unwrap().clipboard.owner == owner_win
+    });
+    // Drain the initial TARGETS SelectionRequest.
+    harness.pump(Duration::from_millis(30));
+    while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+        if let X11Event::SelectionRequest(req) = ev {
+            if req.target == atoms.TARGETS {
+                harness
+                    .client_conn
+                    .send_event(
+                        false,
+                        req.requestor,
+                        EventMask::NO_EVENT,
+                        SelectionNotifyEvent {
+                            response_type: SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: req.time,
+                            requestor: req.requestor,
+                            selection: req.selection,
+                            target: req.target,
+                            property: AtomEnum::NONE.into(),
+                        },
+                    )
+                    .expect("reply TARGETS");
+                harness.client_conn.flush().expect("flush");
+            }
+        }
+    }
+
+    let (r1, w1) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+            .expect("pipe 1");
+    let (r2, w2) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+            .expect("pipe 2");
+    let (r3, w3) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+            .expect("pipe 3");
+
+    {
+        let xwm = harness.state.xwm.as_mut().unwrap();
+        xwm.send_selection(SelectionTarget::Clipboard, "text/plain;charset=utf-8".into(), w1)
+            .expect("send 1");
+        xwm.send_selection(SelectionTarget::Clipboard, "text/html".into(), w2)
+            .expect("send 2");
+        xwm.send_selection(SelectionTarget::Clipboard, "text/plain".into(), w3)
+            .expect("send 3");
+    }
+
+    // Collect SelectionRequests — only the first must arrive while transfer #1 is active.
+    let mut requests = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while requests.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for SelectionRequest #1"
+        );
+        harness.pump(Duration::from_millis(10));
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::SelectionRequest(req) = ev {
+                requests.push(req);
+            }
+        }
+    }
+    harness.pump(Duration::from_millis(50));
+    while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+        if let X11Event::SelectionRequest(req) = ev {
+            requests.push(req);
+        }
+    }
+    assert_eq!(
+        requests.len(),
+        1,
+        "only one ConvertSelection should be in flight at once"
+    );
+    let req1 = requests.remove(0);
+    assert_eq!(req1.target, atoms.UTF8_STRING);
+
+    // Serve request #1 incrementally (INCR) in two chunks.
+    let mut f1 = std::fs::File::from(r1);
+    let mut out1 = Vec::new();
+    harness
+        .client_conn
+        .change_window_attributes(
+            req1.requestor,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .expect("select property change on requestor");
+    harness
+        .client_conn
+        .change_property32(
+            PropMode::REPLACE,
+            req1.requestor,
+            req1.property,
+            atoms.INCR,
+            &[16],
+        )
+        .expect("write INCR marker");
+    harness
+        .client_conn
+        .send_event(
+            false,
+            req1.requestor,
+            EventMask::NO_EVENT,
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: req1.time,
+                requestor: req1.requestor,
+                selection: req1.selection,
+                target: req1.target,
+                property: req1.property,
+            },
+        )
+        .expect("send SelectionNotify INCR");
+    harness.client_conn.flush().expect("flush");
+
+    let wait_prop_delete =
+        |harness: &mut TestXwmHarness,
+         win: X11Window,
+         prop: u32,
+         reader: &mut std::fs::File,
+         out: &mut Vec<u8>,
+         extra_reqs: &mut Vec<x11rb::protocol::xproto::SelectionRequestEvent>| {
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut buf = [0u8; 4096];
+            loop {
+                assert!(
+                    Instant::now() < dl,
+                    "timed out waiting for PropertyNotify(DELETE)"
+                );
+                harness.pump(Duration::from_millis(10));
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+                    match ev {
+                        X11Event::PropertyNotify(pn)
+                            if pn.window == win && pn.atom == prop && pn.state == Property::DELETE =>
+                        {
+                            return;
+                        }
+                        X11Event::SelectionRequest(req) => extra_reqs.push(req),
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+    wait_prop_delete(
+        &mut harness,
+        req1.requestor,
+        req1.property,
+        &mut f1,
+        &mut out1,
+        &mut requests,
+    );
+    assert!(
+        requests.is_empty(),
+        "request #2 must not start before INCR #1 completes"
+    );
+
+    harness
+        .client_conn
+        .change_property8(
+            PropMode::REPLACE,
+            req1.requestor,
+            req1.property,
+            req1.target,
+            b"hello-",
+        )
+        .expect("write chunk 1");
+    harness.client_conn.flush().expect("flush");
+    wait_prop_delete(
+        &mut harness,
+        req1.requestor,
+        req1.property,
+        &mut f1,
+        &mut out1,
+        &mut requests,
+    );
+    assert!(requests.is_empty(), "request #2 must not start mid-INCR");
+
+    harness
+        .client_conn
+        .change_property8(
+            PropMode::REPLACE,
+            req1.requestor,
+            req1.property,
+            req1.target,
+            b"incr-1",
+        )
+        .expect("write chunk 2");
+    harness.client_conn.flush().expect("flush");
+    wait_prop_delete(
+        &mut harness,
+        req1.requestor,
+        req1.property,
+        &mut f1,
+        &mut out1,
+        &mut requests,
+    );
+
+    // Send 0-byte INCR terminator.
+    harness
+        .client_conn
+        .change_property8(PropMode::REPLACE, req1.requestor, req1.property, req1.target, &[])
+        .expect("write INCR terminator");
+    harness.client_conn.flush().expect("flush");
+
+    // Request #2 should now start and pipe #1 should reach EOF.
+    let dl = Instant::now() + Duration::from_secs(2);
+    let mut buf = [0u8; 4096];
+    let mut eof1 = false;
+    while !eof1 || requests.is_empty() {
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for transfer #1 EOF and request #2"
+        );
+        harness.pump(Duration::from_millis(10));
+        if !eof1 {
+            match f1.read(&mut buf) {
+                Ok(0) => eof1 = true,
+                Ok(n) => out1.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::SelectionRequest(req) = ev {
+                requests.push(req);
+            }
+        }
+    }
+    assert_eq!(out1, b"hello-incr-1");
+    assert_eq!(requests.len(), 1);
+    let req2 = requests.remove(0);
+    assert_eq!(req2.target, html_atom);
+
+    // Serve request #2 non-incrementally.
+    harness
+        .client_conn
+        .change_property8(
+            PropMode::REPLACE,
+            req2.requestor,
+            req2.property,
+            req2.target,
+            b"<b>2</b>",
+        )
+        .expect("write req2");
+    harness
+        .client_conn
+        .send_event(
+            false,
+            req2.requestor,
+            EventMask::NO_EVENT,
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: req2.time,
+                requestor: req2.requestor,
+                selection: req2.selection,
+                target: req2.target,
+                property: req2.property,
+            },
+        )
+        .expect("notify req2");
+    harness.client_conn.flush().expect("flush");
+
+    // Wait for request #3 and read pipe #2.
+    let mut f2 = std::fs::File::from(r2);
+    let mut out2 = Vec::new();
+    let mut eof2 = false;
+    let dl = Instant::now() + Duration::from_secs(2);
+    while !eof2 || requests.is_empty() {
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for transfer #2 and request #3"
+        );
+        harness.pump(Duration::from_millis(10));
+        if !eof2 {
+            match f2.read(&mut buf) {
+                Ok(0) => eof2 = true,
+                Ok(n) => out2.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::SelectionRequest(req) = ev {
+                requests.push(req);
+            }
+        }
+    }
+    assert_eq!(out2, b"<b>2</b>");
+    assert_eq!(requests.len(), 1);
+    let req3 = requests.remove(0);
+    assert_eq!(req3.target, atoms.TEXT);
+
+    // Serve request #3.
+    harness
+        .client_conn
+        .change_property8(
+            PropMode::REPLACE,
+            req3.requestor,
+            req3.property,
+            req3.target,
+            b"plain-3",
+        )
+        .expect("write req3");
+    harness
+        .client_conn
+        .send_event(
+            false,
+            req3.requestor,
+            EventMask::NO_EVENT,
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: req3.time,
+                requestor: req3.requestor,
+                selection: req3.selection,
+                target: req3.target,
+                property: req3.property,
+            },
+        )
+        .expect("notify req3");
+    harness.client_conn.flush().expect("flush");
+
+    let mut f3 = std::fs::File::from(r3);
+    let mut out3 = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(Instant::now() < dl, "timed out waiting for transfer #3 EOF");
+        harness.pump(Duration::from_millis(10));
+        match f3.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out3.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+    }
+    assert_eq!(out3, b"plain-3");
+}
+
+#[test]
+fn send_selection_stall_timeout_unblocks_queue() {
+    let Some(mut harness) = TestXwmHarness::try_spawn() else {
+        return;
+    };
+
+    let atoms = harness.atoms();
+    let root = harness.root();
+    let owner_win = harness.create_test_window(root, false);
+
+    harness.state.xwm.as_mut().unwrap().clipboard.incoming_timeout = Duration::from_millis(80);
+    harness
+        .client_conn
+        .set_selection_owner(owner_win, atoms.CLIPBOARD, x11rb::CURRENT_TIME)
+        .expect("set selection owner");
+    harness.client_conn.flush().expect("flush");
+    harness.dispatch_until(Duration::from_secs(2), |s| {
+        s.xwm.as_ref().unwrap().clipboard.owner == owner_win
+    });
+    // Drain TARGETS request.
+    harness.pump(Duration::from_millis(30));
+    while harness.client_conn.poll_for_event().expect("poll").is_some() {}
+
+    let (r1, w1) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+            .expect("pipe 1");
+    let (r2, w2) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+            .expect("pipe 2");
+
+    {
+        let xwm = harness.state.xwm.as_mut().unwrap();
+        xwm.send_selection(SelectionTarget::Clipboard, "text/plain".into(), w1)
+            .expect("send 1");
+        xwm.send_selection(SelectionTarget::Clipboard, "text/plain;charset=utf-8".into(), w2)
+            .expect("send 2");
+    }
+
+    // Intentionally ignore SelectionRequest #1 (simulating a wedged X11 owner) until #2 arrives.
+    let mut f1 = std::fs::File::from(r1);
+    let mut f2 = std::fs::File::from(r2);
+    let mut eof1 = false;
+    let mut req2 = None;
+    let dl = Instant::now() + Duration::from_secs(2);
+    let mut buf = [0u8; 64];
+    while !eof1 || req2.is_none() {
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for stall timeout to advance queue"
+        );
+        harness.pump(Duration::from_millis(15));
+        if !eof1 {
+            match f1.read(&mut buf) {
+                Ok(0) => eof1 = true,
+                Ok(n) => panic!("unexpected {n} bytes on stalled pipe"),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        while let Some(ev) = harness.client_conn.poll_for_event().expect("poll") {
+            if let X11Event::SelectionRequest(req) = ev {
+                if req.target == atoms.UTF8_STRING {
+                    req2 = Some(req);
+                }
+            }
+        }
+    }
+
+    let req2 = req2.unwrap();
+    harness
+        .client_conn
+        .change_property8(
+            PropMode::REPLACE,
+            req2.requestor,
+            req2.property,
+            req2.target,
+            b"recovered",
+        )
+        .expect("write req2");
+    harness
+        .client_conn
+        .send_event(
+            false,
+            req2.requestor,
+            EventMask::NO_EVENT,
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: req2.time,
+                requestor: req2.requestor,
+                selection: req2.selection,
+                target: req2.target,
+                property: req2.property,
+            },
+        )
+        .expect("notify req2");
+    harness.client_conn.flush().expect("flush");
+
+    let mut out2 = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(Instant::now() < dl, "timed out waiting for transfer #2");
+        harness.pump(Duration::from_millis(10));
+        match f2.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out2.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+    }
+    assert_eq!(out2, b"recovered");
 }

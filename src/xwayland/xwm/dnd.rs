@@ -61,7 +61,7 @@ pub struct XWmDnd {
 
 impl XWmDnd {
     pub fn new(conn: &Arc<RustConnection>, screen: &Screen, atoms: &Atoms) -> Result<Self, ReplyOrIdError> {
-        let selection = XWmSelection::new(conn, screen, atoms, atoms.XdndSelection)?;
+        let selection = XWmSelection::new(conn, screen, atoms, atoms.XdndSelection, None)?;
 
         conn.change_property32(
             PropMode::REPLACE,

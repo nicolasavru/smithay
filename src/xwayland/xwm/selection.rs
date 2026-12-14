@@ -1,11 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-use calloop::{LoopHandle, RegistrationToken};
+use calloop::{LoopHandle, RegistrationToken, ping};
 use tracing::{debug, trace, warn};
 use x11rb::{
     connection::Connection as _,
@@ -14,8 +15,8 @@ use x11rb::{
         xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::{
             Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply, PropMode,
-            SELECTION_NOTIFY_EVENT, Screen, SelectionNotifyEvent, SelectionRequestEvent, Window as X11Window,
-            WindowClass,
+            SELECTION_NOTIFY_EVENT, Screen, SelectionNotifyEvent, SelectionRequestEvent, Visualid,
+            Window as X11Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -31,12 +32,31 @@ use crate::{
 // and there is no way to query the maximum size, you just get a non-descriptive `Length` error...
 pub const INCR_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Maximum time an active incoming X11 -> Wayland selection transfer may stall without
+/// progress before being aborted so queued transfers can proceed.
+pub const INCOMING_TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub struct QueuedIncomingTransfer {
+    pub atom: Atom,
+    pub fd: OwnedFd,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveIncomingTransfer {
+    pub window: X11Window,
+    pub last_activity: Instant,
+}
+
 #[derive(Debug)]
 pub struct XWmSelection {
     pub atom: Atom,
 
     pub conn: Arc<RustConnection>,
     pub atoms: Atoms,
+    pub root: X11Window,
+    pub root_depth: u8,
+    pub root_visual: Visualid,
     pub window: OwnedX11Window,
     pub owner: X11Window,
     pub mime_types: Vec<String>,
@@ -45,6 +65,10 @@ pub struct XWmSelection {
     pub pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
     pub incoming: HashMap<X11Window, IncomingTransfer>,
     pub outgoing: HashMap<X11Window, OutgoingTransfer>,
+    pub queued_incoming: VecDeque<QueuedIncomingTransfer>,
+    pub active_incoming: Option<ActiveIncomingTransfer>,
+    pub incoming_timeout: Duration,
+    pub timeout_ping: Option<ping::Ping>,
 }
 
 pub struct IncomingTransfer {
@@ -180,6 +204,7 @@ impl XWmSelection {
         screen: &Screen,
         atoms: &Atoms,
         atom: Atom,
+        timeout_ping: Option<ping::Ping>,
     ) -> Result<Self, ReplyOrIdError> {
         let window = conn.generate_id()?;
         conn.create_window(
@@ -218,6 +243,9 @@ impl XWmSelection {
             atom,
             conn: conn.clone(),
             atoms: *atoms,
+            root: screen.root,
+            root_depth: screen.root_depth,
+            root_visual: screen.root_visual,
             window: OwnedX11Window::new(window, conn),
             owner: x11rb::NONE,
             mime_types: Vec::new(),
@@ -225,21 +253,137 @@ impl XWmSelection {
             pending_transfers: Arc::new(Mutex::new(HashMap::new())),
             incoming: HashMap::new(),
             outgoing: HashMap::new(),
+            queued_incoming: VecDeque::new(),
+            active_incoming: None,
+            incoming_timeout: INCOMING_TRANSFER_TIMEOUT,
+            timeout_ping,
         })
     }
 
+    pub fn enqueue_incoming(&mut self, atom: Atom, fd: OwnedFd) -> Result<(), ReplyOrIdError> {
+        if self.active_incoming.is_none() {
+            self.start_incoming_transfer(atom, fd)
+        } else {
+            self.queued_incoming
+                .push_back(QueuedIncomingTransfer { atom, fd });
+            Ok(())
+        }
+    }
+
+    fn start_incoming_transfer(&mut self, atom: Atom, fd: OwnedFd) -> Result<(), ReplyOrIdError> {
+        let incoming_window = self.conn.generate_id()?;
+        self.conn.create_window(
+            self.root_depth,
+            incoming_window,
+            self.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            self.root_visual,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )?;
+        let owned_window = OwnedX11Window::new(incoming_window, &self.conn);
+        self.conn.convert_selection(
+            incoming_window,
+            self.atom,
+            atom,
+            self.atoms._WL_SELECTION,
+            x11rb::CURRENT_TIME,
+        )?;
+        self.conn.flush()?;
+
+        self.pending_transfers
+            .lock()
+            .unwrap()
+            .insert(incoming_window, (owned_window, fd));
+        self.active_incoming = Some(ActiveIncomingTransfer {
+            window: incoming_window,
+            last_activity: Instant::now(),
+        });
+        if let Some(ping) = &self.timeout_ping {
+            ping.ping();
+        }
+        Ok(())
+    }
+
+    pub fn touch_incoming_activity(&mut self, window: X11Window) {
+        if let Some(active) = &mut self.active_incoming {
+            if active.window == window {
+                active.last_activity = Instant::now();
+            }
+        }
+    }
+
+    pub fn finish_incoming(&mut self, window: X11Window) {
+        if !self.active_incoming.is_some_and(|a| a.window == window) {
+            return;
+        }
+        self.active_incoming = None;
+
+        while let Some(next) = self.queued_incoming.pop_front() {
+            match self.start_incoming_transfer(next.atom, next.fd) {
+                Ok(()) => return,
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        selection = ?self.type_(),
+                        "Failed to start queued incoming selection transfer",
+                    );
+                }
+            }
+        }
+
+        if let Some(ping) = &self.timeout_ping {
+            ping.ping();
+        }
+    }
+
+    pub fn incoming_deadline(&self) -> Option<Instant> {
+        self.active_incoming
+            .map(|active| active.last_activity + self.incoming_timeout)
+    }
+
+    pub fn expire_stalled_incoming<D>(&mut self, loop_handle: &LoopHandle<'_, D>, now: Instant) {
+        let Some(active) = self.active_incoming else {
+            return;
+        };
+        if now.saturating_duration_since(active.last_activity) < self.incoming_timeout {
+            return;
+        }
+
+        warn!(
+            window = active.window,
+            selection = ?self.type_(),
+            "Incoming X11 selection transfer stalled, aborting",
+        );
+        self.pending_transfers.lock().unwrap().remove(&active.window);
+        if let Some(transfer) = self.incoming.remove(&active.window) {
+            transfer.destroy(loop_handle);
+        }
+        self.finish_incoming(active.window);
+    }
+
     pub fn window_destroyed<D>(&mut self, window: &X11Window, loop_handle: &LoopHandle<'_, D>) -> bool {
-        (if let Some(transfer) = self.incoming.remove(window) {
+        let removed_incoming = if let Some(transfer) = self.incoming.remove(window) {
             transfer.destroy(loop_handle);
             true
         } else {
             false
-        }) || (if let Some(transfer) = self.outgoing.remove(window) {
+        };
+        let removed_outgoing = if let Some(transfer) = self.outgoing.remove(window) {
             transfer.destroy(loop_handle);
             true
         } else {
             false
-        }) || self.pending_transfers.lock().unwrap().remove(window).is_some()
+        };
+        let removed_pending = self.pending_transfers.lock().unwrap().remove(window).is_some();
+        if removed_incoming || removed_pending {
+            self.finish_incoming(*window);
+        }
+        removed_incoming || removed_outgoing || removed_pending
     }
 
     pub fn has_window(&self, window: &X11Window) -> bool {
@@ -355,6 +499,7 @@ pub fn write_selection_callback(
         Ok(true) => {
             if transfer.incr {
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                conn.flush()?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 debug!(?transfer, "Non-Incr Transfer complete!");
@@ -362,17 +507,32 @@ pub fn write_selection_callback(
             }
         }
         Ok(false) => Ok(IncomingAction::WaitForWritable),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(IncomingAction::WaitForWritable),
         Err(err) => {
             warn!(?err, "Transfer errored");
+            transfer.source_data.clear();
             if transfer.incr {
                 // even if it failed, we still need to drain the incr transfer
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                conn.flush()?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 Ok(IncomingAction::Done)
             }
         }
     }
+}
+
+pub fn should_emit_cleared_selection(
+    prev_owner: X11Window,
+    new_owner: X11Window,
+    proxy_window: X11Window,
+) -> bool {
+    new_owner == x11rb::NONE && prev_owner != proxy_window
+}
+
+pub fn is_selection_meta_atom(atom: Atom, atoms: &Atoms) -> bool {
+    atom == atoms.TARGETS || atom == atoms.TIMESTAMP || atom == atoms.MULTIPLE || atom == atoms.SAVE_TARGETS
 }
 
 pub fn send_selection_notify_resp(
